@@ -1,0 +1,1354 @@
+// Web port of the Blackhole macOS renderer (BlackHoleMetalRenderer.swift) for the single-background,
+// single-black-hole mode. Camera, hover path, frame offset, scene pacing, interpolation and dynamic
+// render scale follow the Swift code; see the comments that name each native function.
+
+import { sceneShader, compositeShader } from './shaders.js';
+import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
+
+// ---------------------------------------------------------------------------------------------------
+// Settings (SettingsStore.swift)
+
+const PRESETS = {
+  // single-medium-save, shown as "Light"
+  light: { id: 'single-medium-save', label: 'Light', renderScale: 0.9, traceSteps: 246, stepSize: 0.104, diskNoiseLod: 3, baseSceneTargetFPS: 30 },
+  // single-medium, shown as "Medium"
+  medium: { id: 'single-medium', label: 'Medium', renderScale: 1.0, traceSteps: 300, stepSize: 0.1, diskNoiseLod: 5, baseSceneTargetFPS: 60 },
+};
+
+// SimulationSettings.defaults / savedHighVisualTuning (identical for both single presets).
+const DISK = {
+  diskHeight: 0.83,
+  diskInnerRadius: 3.3,
+  diskOuterRadius: 10.5,
+  diskLit: 0.39,
+  diskDensityV: 4.6,
+  diskDensityH: 4.1,
+  diskNoiseScale: 1.85,
+  diskSpeed: 0.44,
+  diskRotationReversed: true,
+  // amber-classic swatches at the CGGradient locations the native color map uses.
+  swatches: [0xfff3d4, 0xffdb8b, 0xffb660, 0xff7928, 0x992311, 0x14060b],
+  swatchLocations: [0, 0.16, 0.34, 0.56, 0.82, 1],
+};
+
+const CAMERA_DISTANCE = 15.0;
+const CAMERA_FOV_SCALE = 1.0;
+// SimulationSettings.defaults.cameraZoom; the wheel and pinch change settings.cameraZoom within 0.32...3.0.
+const DEFAULT_CAMERA_ZOOM = 1.89;
+const TARGET_FPS = 60;
+
+const params = new URLSearchParams(location.search);
+const STORAGE_KEY = 'blackhole-web-settings-v1';
+
+function loadSettings() {
+  const defaults = {
+    preset: 'light',
+    autoHoverEnabled: true,
+    // Follow mode: the hole glides after the pointer, and the pointer's spot sets the viewing angle
+    // (DesktopModeController's follow-mouse option). Takes precedence over hover and manual control.
+    followPointer: false,
+    hoverAngleLocked: true,
+    hoverSpeed: 0.6,
+    backgroundBrightness: 1.0,
+    fixedBackgroundID: 'andromeda-galaxy',
+    hudVisible: true,
+    cameraZoom: DEFAULT_CAMERA_ZOOM,
+  };
+  let saved = {};
+  try {
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+  } catch {
+    saved = {};
+  }
+  const s = { ...defaults, ...saved };
+  if (params.has('preset')) s.preset = params.get('preset');
+  if (params.has('bg')) s.fixedBackgroundID = params.get('bg');
+  if (params.has('hover')) s.autoHoverEnabled = params.get('hover') !== '0';
+  if (params.has('follow')) s.followPointer = params.get('follow') !== '0';
+  if (!PRESETS[s.preset]) s.preset = 'light';
+  if (!backgroundCatalog.some((b) => b.id === s.fixedBackgroundID)) s.fixedBackgroundID = 'andromeda-galaxy';
+  s.hoverSpeed = clamp(Number(s.hoverSpeed) || 1, 0.2, 4.0);
+  s.backgroundBrightness = clamp(Number(s.backgroundBrightness) || 1, 0.35, 1.8);
+  s.cameraZoom = clamp(Number(s.cameraZoom) || DEFAULT_CAMERA_ZOOM, 0.32, 3.0);
+  return s;
+}
+
+const settings = loadSettings();
+function saveSettings() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Private mode: settings just don't persist.
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Small math helpers
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+function sub(a, b) {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function len(a) {
+  return Math.hypot(a[0], a[1], a[2]);
+}
+function normalized(a) {
+  const l = len(a);
+  return l > 0 ? [a[0] / l, a[1] / l, a[2] / l] : [0, 0, 0];
+}
+function wrapUnit(v) {
+  const w = v - Math.floor(v);
+  return w < 0 ? w + 1 : w;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// DOM
+
+const canvas = document.getElementById('scene');
+const hud = document.getElementById('hud');
+const splash = document.getElementById('splash');
+const loadBadge = document.getElementById('load-badge');
+const errorBox = document.getElementById('error');
+const dock = document.getElementById('dock');
+
+function showError(message) {
+  errorBox.hidden = false;
+  errorBox.querySelector('.error-text').textContent = message;
+  splash.classList.add('gone');
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Renderer state (fields of BlackHoleMetalRenderer)
+
+const state = {
+  cameraYaw: 0,
+  cameraPitch: 0.04,
+  manualFrameOffset: [0, 0],
+  manualFrameTarget: [0, 0],
+  hoverFrameAnchor: null,
+  hoverYawOffset: 0,
+  hoverPitchOffset: 0,
+  hoverClock: 0,
+  hoverLockedPitch: 0.04,
+  autoHoverPhase: Math.random() * Math.PI * 2,
+  cameraRoll: 0,
+  // Follow mode: pointer target in view units (-0.5...0.5 from the centre, +y up), the eased hole offset,
+  // and a sideways lean from the pointer's horizontal speed.
+  pointerTarget: [0, 0],
+  followOffset: [0, 0],
+  followLean: 0,
+  lastPointerSample: null,
+  lastFollowUpdate: 0,
+  diskRotationDirection: DISK.diskRotationReversed ? -1 : 1,
+  diskPhaseOffset: 0,
+  paused: false,
+  sceneTime: 0,
+  lastTimestamp: 0,
+  lastSceneCamera: null,
+  backgroundLongitudeOffset: 0,
+  // scene pacing / history
+  sceneInterpolationAccumulator: 0,
+  sceneHistoryInvalidated: true,
+  sceneHistoryValidCount: 0,
+  currentSceneHistoryIndex: 0,
+  sceneHistoryCameras: [null, null],
+  renderNextSceneWithoutTimeAdvance: true,
+  dynamicSceneRenderScale: 1.0,
+  lastDynamicSceneScaleChangeFrame: 0,
+  drawFrameIndex: 0,
+};
+
+// ?bench=1: measures display fps and scene GPU time per preset and render scale, then POSTs the
+// results to the dev server (server.mjs prints them). Used for the performance write-up.
+const bench = { fixedScale: null, collecting: false, gpuSamples: [], frames: 0, sceneFrames: 0 };
+
+const stats = {
+  fps: TARGET_FPS,
+  sceneFps: 30,
+  onePercentLowFps: TARGET_FPS,
+  frameMs: 0,
+  gpuMs: 0,
+  sceneGpuMs: 0,
+  sceneRateWindowStart: 0,
+  sceneRateWindowCount: 0,
+  frameTimeHistory: [],
+  lastSkyTimings: null,
+  gpuTimingSource: 'none',
+};
+window.__bhStats = stats;
+window.__bhState = state;
+window.__bhSettings = settings;
+
+function preset() {
+  return PRESETS[settings.preset];
+}
+function isMediumSave() {
+  return settings.preset === 'light';
+}
+
+function baseHoverAngles(hoverTime) {
+  const p = state.autoHoverPhase;
+  const yaw = p + hoverTime * 0.055 + Math.sin(hoverTime * 0.032 + p * 0.33) * 0.045;
+  const pitch = 0.04 + Math.sin(hoverTime * 0.078 + p * 0.7) * 0.34 + Math.sin(hoverTime * 0.029 - p * 0.38) * 0.08;
+  return { yaw, pitch };
+}
+
+function alignCameraToCurrentAutoHoverStart() {
+  if (!settings.autoHoverEnabled) return;
+  state.hoverFrameAnchor = null;
+  state.hoverYawOffset = 0;
+  state.hoverPitchOffset = 0;
+  const target = baseHoverAngles(state.hoverClock);
+  state.cameraYaw = target.yaw;
+  state.cameraPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : clamp(target.pitch, -0.58, 0.58);
+}
+
+function continueHoverFromCurrentView() {
+  const target = baseHoverAngles(state.hoverClock);
+  state.hoverFrameAnchor = [...state.manualFrameOffset];
+  state.hoverLockedPitch = clamp(state.cameraPitch, -0.58, 0.58);
+  state.hoverYawOffset = state.cameraYaw - target.yaw;
+  state.hoverPitchOffset = state.cameraPitch - target.pitch;
+}
+
+function invalidateSceneCaches() {
+  state.sceneHistoryInvalidated = true;
+  state.sceneHistoryCameras = [null, null];
+}
+
+function effectiveCameraDistance() {
+  const zoomOut = Math.max(settings.cameraZoom - 1, 0);
+  const zoomIn = Math.max(1 - settings.cameraZoom, 0);
+  return CAMERA_DISTANCE * clamp(1 + zoomOut * 0.24 - zoomIn * 0.16, 0.76, 1.48);
+}
+
+function effectiveFovScale() {
+  const zoomOut = Math.max(settings.cameraZoom - 1, 0);
+  const zoomIn = Math.max(1 - settings.cameraZoom, 0);
+  return CAMERA_FOV_SCALE * clamp(1 + zoomOut * 0.62 - zoomIn * 0.46, 0.56, 2.26);
+}
+
+function autoHoverFrameOffset(t) {
+  // autoHoverFrameMode "roaming" (default)
+  const p = state.autoHoverPhase;
+  return [Math.sin(t * 0.023 + p * 0.41) * 0.18, Math.cos(t * 0.031 - p * 0.27) * 0.14];
+}
+
+function easedManualFrameOffset(dt) {
+  const gx = state.manualFrameTarget[0] - state.manualFrameOffset[0];
+  const gy = state.manualFrameTarget[1] - state.manualFrameOffset[1];
+  if (gx * gx + gy * gy < 1e-8) {
+    state.manualFrameOffset = [...state.manualFrameTarget];
+  } else {
+    const k = Math.min(1, Math.max(dt, 0) * 9);
+    state.manualFrameOffset = [state.manualFrameOffset[0] + gx * k, state.manualFrameOffset[1] + gy * k];
+  }
+  return [...state.manualFrameOffset];
+}
+
+function cameraFromAngles(yaw, pitch, distance) {
+  const cosPitch = Math.cos(pitch);
+  const cameraPosition = [Math.sin(yaw) * cosPitch * distance, Math.sin(pitch) * distance, Math.cos(yaw) * cosPitch * distance];
+  const forward = normalized([-cameraPosition[0], -cameraPosition[1], -cameraPosition[2]]);
+  let right = cross(forward, [0, 1, 0]);
+  right = len(right) < 0.0001 ? [1, 0, 0] : normalized(right);
+  const up = normalized(cross(right, forward));
+  return { cameraPosition, forward, right, up };
+}
+
+// buildScene (orbit hover / manual control)
+function buildScene(dt) {
+  const distance = effectiveCameraDistance();
+  const hoverActive = settings.autoHoverEnabled;
+  if (hoverActive) state.hoverClock += Math.max(dt, 0) * 1.15 * settings.hoverSpeed;
+  const orbitHoverTime = state.hoverClock;
+  const orbitFrameOffset = autoHoverFrameOffset(orbitHoverTime);
+  if (hoverActive) state.hoverPitchOffset *= Math.exp(-Math.max(dt, 0) / 12);
+  const baseHover = baseHoverAngles(orbitHoverTime);
+  const autoHoverYaw = baseHover.yaw + state.hoverYawOffset;
+  const autoHoverPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : baseHover.pitch + state.hoverPitchOffset;
+  const smoothing = 1 - Math.exp(-dt * 2.0);
+
+  if (settings.followPointer) return buildFollowScene(dt, distance);
+  if (hoverActive) {
+    const targetPitch = clamp(autoHoverPitch, -0.58, 0.58);
+    state.cameraYaw += (autoHoverYaw - state.cameraYaw) * smoothing;
+    state.cameraPitch += (targetPitch - state.cameraPitch) * smoothing;
+  }
+  state.cameraRoll *= Math.exp(-Math.max(dt, 0) / 0.5);
+  const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
+  camera.frameOffset = hoverActive ? (state.hoverFrameAnchor ? [...state.hoverFrameAnchor] : orbitFrameOffset) : easedManualFrameOffset(dt);
+  return camera;
+}
+
+// Follow mode (MouseFollower in DesktopWallpaperMode.swift): the hole eases toward the pointer; higher on
+// the screen looks down on the disk, lower looks up at it, left/right lean the axis, and moving sideways
+// leans it a little more. The yaw keeps turning slowly from wherever it is, so the view stays alive.
+function buildFollowScene(dt, distance) {
+  // Ease in wall-clock time, not scene time: on a slow GPU the scene steps stay short while real time
+  // runs on, and the hole would trail far behind the pointer.
+  const now = performance.now() / 1000;
+  const step = dt > 0 && state.lastFollowUpdate > 0 ? Math.min(Math.max(now - state.lastFollowUpdate, 0), 0.25) : 0;
+  state.lastFollowUpdate = now;
+  const [tx, ty] = state.pointerTarget;
+  const positionBlend = 1 - Math.exp(-step / 0.3);
+  state.followOffset = [
+    state.followOffset[0] + (tx - state.followOffset[0]) * positionBlend,
+    state.followOffset[1] + (ty - state.followOffset[1]) * positionBlend,
+  ];
+  state.followLean *= Math.exp(-step / 0.6);
+  const angleBlend = 1 - Math.exp(-step / 0.47);
+  const sway = Math.sin(state.sceneTime * 0.11) * 0.04;
+  const targetPitch = clamp(ty * 1.1 + sway, -0.58, 0.58);
+  const targetRoll = tx * 0.9 + state.followLean + sway * 0.5;
+  state.cameraYaw += step * 0.04 * settings.hoverSpeed;
+  state.cameraPitch += (targetPitch - state.cameraPitch) * angleBlend;
+  state.cameraRoll += (targetRoll - state.cameraRoll) * angleBlend;
+  const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
+  camera.frameOffset = frameOffsetForView(state.followOffset);
+  return camera;
+}
+
+// View units (+y up) to the shader's frame offset, which shifts uv (+y down on the canvas).
+function frameOffsetForView(offset) {
+  return [offset[0], -offset[1]];
+}
+function viewForFrameOffset(offset) {
+  return [offset[0], -offset[1]];
+}
+
+// Rolling the camera tilts the disk (and its axis) on screen (applyRoamingView).
+function applyRoll(camera, roll) {
+  if (Math.abs(roll) < 1e-6) return camera;
+  const c = Math.cos(roll);
+  const s = Math.sin(roll);
+  const { right, up } = camera;
+  camera.right = normalized([right[0] * c + up[0] * s, right[1] * c + up[1] * s, right[2] * c + up[2] * s]);
+  camera.up = normalized([up[0] * c - right[0] * s, up[1] * c - right[1] * s, up[2] * c - right[2] * s]);
+  return camera;
+}
+
+function setPointerTarget(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const x = clamp((clientX - rect.left) / rect.width - 0.5, -0.5, 0.5);
+  const y = clamp(0.5 - (clientY - rect.top) / rect.height, -0.5, 0.5);
+  const now = performance.now() / 1000;
+  const last = state.lastPointerSample;
+  if (last && now > last.t) {
+    const speed = (x - last.x) / Math.min(Math.max(now - last.t, 1 / 240), 0.25);
+    const lean = clamp(-speed * 0.35, -0.35, 0.35);
+    state.followLean += (lean - state.followLean) * 0.35;
+  }
+  state.lastPointerSample = { x, y, t: now };
+  state.pointerTarget = [x, y];
+}
+
+function sceneMatches(a, b, tol) {
+  const t2 = tol * tol;
+  const d2 = (x, y) => x.reduce((s, v, i) => s + (v - y[i]) ** 2, 0);
+  return (
+    d2(a.cameraPosition, b.cameraPosition) <= t2 &&
+    d2(a.forward, b.forward) <= t2 &&
+    d2(a.right, b.right) <= t2 &&
+    d2(a.up, b.up) <= t2 &&
+    d2(a.frameOffset, b.frameOffset) <= t2
+  );
+}
+
+function updateBackgroundLongitudeOffsetForCurrentView() {
+  const forward = state.lastSceneCamera ? state.lastSceneCamera.forward : cameraFromAngles(state.cameraYaw, state.cameraPitch, effectiveCameraDistance()).forward;
+  const ray = normalized(forward);
+  const longitude = wrapUnit(0.5 - Math.atan2(ray[2], ray[0]) / (Math.PI * 2));
+  state.backgroundLongitudeOffset = wrapUnit(0.5 - longitude);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Pacing (sceneComputationTargetFPS, effectiveSceneRenderStep, updateDynamicSceneRenderScale)
+
+let drawableWidth = 2;
+let drawableHeight = 2;
+function drawablePixelCount() {
+  return drawableWidth * drawableHeight;
+}
+function drawablePressureBoost() {
+  const n = drawablePixelCount();
+  if (n > 5_000_000) return 0.38;
+  if (n > 3_200_000) return 0.18;
+  return 0;
+}
+function gpuPressure() {
+  return stats.gpuMs / Math.max(1000 / TARGET_FPS, 0.1) + drawablePressureBoost();
+}
+
+function sceneComputationTargetFPS() {
+  const base = preset().baseSceneTargetFPS;
+  if (!(stats.gpuMs > 0) || state.drawFrameIndex <= 8) return base;
+  const p = gpuPressure();
+  if (isMediumSave()) {
+    if (p > 3.0) return 14;
+    if (p > 2.2) return 18;
+    if (p > 1.6) return 22;
+    if (p > 1.25) return 26;
+    return base;
+  }
+  if (p > 3.0) return 16;
+  if (p > 2.2) return 20;
+  if (p > 1.6) return 24;
+  if (p > 1.25) return 30;
+  return base;
+}
+
+function effectiveSceneRenderStep() {
+  const target = sceneComputationTargetFPS();
+  const gpuSustainable = stats.sceneGpuMs > 0 ? 1000 / (stats.sceneGpuMs * 1.15) : target;
+  return 1 / Math.max(12, Math.min(target, TARGET_FPS, gpuSustainable));
+}
+
+function shouldUseFrameInterpolation() {
+  // Fixed-scale bench runs render a scene every display frame to measure what the GPU sustains.
+  if (bench.fixedScale !== null) return false;
+  if (TARGET_FPS > sceneComputationTargetFPS() + 0.5) return true;
+  const stable = Math.max(1, Math.min(stats.onePercentLowFps, stats.fps));
+  return stable < TARGET_FPS * 0.94;
+}
+
+function minimumDynamicSceneRenderScale() {
+  const n = drawablePixelCount();
+  if (isMediumSave()) {
+    if (n > 5_000_000) return 0.46;
+    if (n > 3_200_000) return 0.5;
+    return 0.54;
+  }
+  if (n > 5_000_000) return 0.46;
+  if (n > 3_200_000) return 0.52;
+  return 0.6;
+}
+
+function updateDynamicSceneRenderScale() {
+  if (bench.fixedScale !== null) {
+    if (state.dynamicSceneRenderScale !== bench.fixedScale) {
+      state.dynamicSceneRenderScale = bench.fixedScale;
+      invalidateSceneCaches();
+    }
+    return;
+  }
+  if (!(stats.gpuMs > 0) || state.drawFrameIndex <= 8) {
+    state.dynamicSceneRenderScale = 1.0;
+    return;
+  }
+  const p = gpuPressure();
+  const displayRatio = stats.fps / Math.max(TARGET_FPS, 24);
+  const minimumScale = minimumDynamicSceneRenderScale();
+  const largeDrawable = drawablePixelCount() > 3_200_000;
+  const conservativeMedium = settings.preset === 'medium';
+  const reduced = isMediumSave();
+  let next = state.dynamicSceneRenderScale;
+  if (conservativeMedium) {
+    if (p > 4.0) next -= 0.14;
+    else if (p > 3.2) next -= 0.1;
+    else if (p > 2.6) next -= 0.06;
+    else if (p < 0.62 && displayRatio > 0.98) next += 0.02;
+  } else {
+    if (p > 3.2) next -= 0.16;
+    else if (p > 2.4) next -= 0.12;
+    else if (p > 1.8) next -= 0.09;
+    else if (p > 1.35) next -= 0.06;
+    else if (p > 1.12) next -= 0.04;
+    else if (p < 0.74 && displayRatio > 0.94) next += 0.02;
+    else if (p < 0.58 && displayRatio > 1.02) next += 0.04;
+  }
+  if (stats.sceneGpuMs > 0) {
+    const budget = (1000 / Math.max(TARGET_FPS, 24)) * 0.85;
+    if (stats.sceneGpuMs > budget * 1.15) next = Math.min(next, state.dynamicSceneRenderScale - 0.1);
+    else if (stats.sceneGpuMs < budget * 0.55 && p < 1.0) next = Math.max(next, state.dynamicSceneRenderScale + 0.1);
+  }
+  next = Math.round(clamp(next, minimumScale, 1.0) * 10) / 10;
+  const minFrames = largeDrawable ? (conservativeMedium ? 26 : reduced ? 12 : 20) : conservativeMedium ? 42 : reduced ? 18 : 30;
+  if (Math.abs(next - state.dynamicSceneRenderScale) >= 0.095 && state.drawFrameIndex - state.lastDynamicSceneScaleChangeFrame >= minFrames) {
+    state.dynamicSceneRenderScale = next;
+    state.lastDynamicSceneScaleChangeFrame = state.drawFrameIndex;
+    invalidateSceneCaches();
+  }
+}
+
+function effectiveSceneTextureSize() {
+  const scale = state.dynamicSceneRenderScale * preset().renderScale;
+  const edge = (l) => Math.max(2, Math.min(Math.max(Math.round(l * scale), 2), maxTextureEdge) & ~1);
+  return [edge(drawableWidth), edge(drawableHeight)];
+}
+
+function recordFrameSample(dt) {
+  const h = stats.frameTimeHistory;
+  h.push(dt);
+  if (h.length > 240) h.shift();
+  if (state.drawFrameIndex % 30 === 0 && h.length >= 30) {
+    const sorted = [...h].sort((a, b) => b - a);
+    const worst = sorted.slice(0, Math.max(1, Math.floor(sorted.length * 0.01)));
+    const avgWorst = worst.reduce((s, v) => s + v, 0) / worst.length;
+    stats.onePercentLowFps = 1 / Math.max(avgWorst, 1e-4);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// WebGPU setup
+
+let device;
+let context;
+let canvasFormat;
+let scenePipeline;
+let compositePipeline;
+let sceneUniformBuffer;
+let compositeUniformBuffer;
+let clampSampler;
+let envTexture;
+let colorMapTexture;
+let sceneTextures = [null, null];
+let sceneTextureSize = [0, 0];
+let maxTextureEdge = 8192;
+let timestamp = null; // { querySet, resolveBuffer, readBuffers: [], pending }
+
+function buildColorMapData() {
+  // CGGradient drawn into a 256-wide sRGB bitmap and uploaded without sRGB decode: linear interpolation of
+  // the 8-bit component values between swatches.
+  const width = 256;
+  const data = new Uint8Array(width * 4);
+  const cols = DISK.swatches.map((hex) => [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255]);
+  const locs = DISK.swatchLocations;
+  for (let x = 0; x < width; x++) {
+    const t = (x + 0.5) / width;
+    let k = 0;
+    while (k < locs.length - 2 && t > locs[k + 1]) k++;
+    const f = clamp((t - locs[k]) / (locs[k + 1] - locs[k]), 0, 1);
+    for (let c = 0; c < 3; c++) data[x * 4 + c] = Math.round(lerp(cols[k][c], cols[k + 1][c], f));
+    data[x * 4 + 3] = 255;
+  }
+  return data;
+}
+
+async function initGPU() {
+  if (!navigator.gpu) {
+    throw new Error('이 브라우저는 WebGPU를 지원하지 않습니다. Chrome 113 이상(또는 Edge)에서 열어 주세요.');
+  }
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) throw new Error('WebGPU 어댑터를 찾지 못했습니다.');
+  const info = adapter.info || {};
+  stats.adapterInfo = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' / ');
+  const features = [];
+  if (adapter.features.has('timestamp-query')) features.push('timestamp-query');
+  // Phones and tablets: a 4096-wide sky (32 MB) instead of 8192 (128 MB), so the tab is not killed for memory.
+  const handheld = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 1100;
+  maxTextureEdge = Math.min(adapter.limits.maxTextureDimension2D, handheld ? 4096 : 8192);
+  device = await adapter.requestDevice({
+    requiredFeatures: features,
+    requiredLimits: { maxTextureDimension2D: maxTextureEdge },
+  });
+  device.lost.then((info) => showError(`GPU 장치가 사라졌습니다: ${info.message}`));
+
+  context = canvas.getContext('webgpu');
+  canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+  // The native CAMetalLayer has no colorspace set, so values reach a P3 MacBook panel unconverted.
+  // display-p3 reproduces that on wide-gamut screens; plain sRGB screens keep sRGB.
+  const wideGamut = matchMedia('(color-gamut: p3)').matches;
+  context.configure({ device, format: canvasFormat, alphaMode: 'opaque', colorSpace: wideGamut ? 'display-p3' : 'srgb' });
+
+  const sceneModule = device.createShaderModule({ code: sceneShader });
+  const compositeModule = device.createShaderModule({ code: compositeShader });
+  for (const m of [sceneModule, compositeModule]) {
+    const info = await m.getCompilationInfo();
+    const errors = info.messages.filter((x) => x.type === 'error');
+    if (errors.length) throw new Error('WGSL 컴파일 오류:\n' + errors.map((e) => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
+  }
+
+  scenePipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: sceneModule, entryPoint: 'fullscreenVertex' },
+    fragment: { module: sceneModule, entryPoint: 'blackHoleFragment', targets: [{ format: 'rgba8unorm' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  compositePipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: compositeModule, entryPoint: 'fullscreenVertex' },
+    fragment: { module: compositeModule, entryPoint: 'interpolateFrameFragment', targets: [{ format: canvasFormat }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  sceneUniformBuffer = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+
+  envTexture = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: envTexture }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+  colorMapTexture = device.createTexture({ size: [256, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  device.queue.writeTexture({ texture: colorMapTexture }, buildColorMapData(), { bytesPerRow: 256 * 4 }, [256, 1]);
+
+  if (features.includes('timestamp-query')) {
+    timestamp = {
+      querySet: device.createQuerySet({ type: 'timestamp', count: 2 }),
+      resolveBuffer: device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+      readBuffers: [],
+    };
+    stats.gpuTimingSource = 'timestamp-query';
+  } else {
+    stats.gpuTimingSource = 'submit-to-done';
+  }
+}
+
+function ensureSceneTextures(size) {
+  if (sceneTextures[0] && sceneTextureSize[0] === size[0] && sceneTextureSize[1] === size[1]) return;
+  for (const t of sceneTextures) t && t.destroy();
+  sceneTextures = [0, 1].map(() =>
+    device.createTexture({ size, format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING })
+  );
+  sceneTextureSize = size;
+  state.sceneHistoryCameras = [null, null];
+  state.sceneHistoryValidCount = 0;
+  state.currentSceneHistoryIndex = 0;
+  state.sceneHistoryInvalidated = true;
+}
+
+const uniformData = new Float32Array(32);
+function writeSceneUniforms(size, scene) {
+  const p = preset();
+  const u = uniformData;
+  u[0] = size[0];
+  u[1] = size[1];
+  u[2] = state.sceneTime;
+  u[3] = effectiveFovScale();
+  u.set(scene.cameraPosition, 4);
+  u[7] = Math.max(1, Math.min(p.traceSteps, 420));
+  u.set(scene.forward, 8);
+  u[11] = p.stepSize;
+  u.set(scene.right, 12);
+  u[15] = Math.max(1, Math.min(p.diskNoiseLod, 8));
+  u.set(scene.up, 16);
+  u[19] = DISK.diskHeight;
+  u[20] = scene.frameOffset[0];
+  u[21] = scene.frameOffset[1];
+  u[22] = DISK.diskInnerRadius;
+  u[23] = DISK.diskOuterRadius;
+  u[24] = DISK.diskLit;
+  u[25] = DISK.diskDensityV;
+  u[26] = DISK.diskDensityH;
+  u[27] = DISK.diskNoiseScale;
+  u[28] = DISK.diskSpeed * 0.82 * state.diskRotationDirection; // currentSignedDiskSpeed
+  u[29] = state.diskPhaseOffset;
+  u[30] = settings.backgroundBrightness;
+  u[31] = state.backgroundLongitudeOffset;
+  device.queue.writeBuffer(sceneUniformBuffer, 0, u);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Sky loading (worker decode, like the native environmentBuildQueue)
+
+const skyWorker = new Worker(new URL('./sky-worker.js', import.meta.url), { type: 'module' });
+let skyGeneration = 0;
+let firstSkyLoaded = false;
+
+function requestSky() {
+  const entry = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID) || backgroundCatalog[0];
+  skyGeneration += 1;
+  // effectiveSingleBackgroundEnvironmentWidth: max(original width, 6144), capped by the GPU limit (8192 here).
+  const envWidth = Math.min(Math.max(entry.originalWidth, 6144), maxTextureEdge);
+  loadBadge.hidden = false;
+  loadBadge.textContent = `배경 로드 중… ${entry.label}`;
+  skyWorker.postMessage({
+    generation: skyGeneration,
+    url: new URL(`../public/bg/${entry.file}`, import.meta.url).href,
+    envWidth,
+    imageWidth: entry.width,
+    imageHeight: entry.height,
+  });
+}
+
+skyWorker.onmessage = (event) => {
+  const { generation, sky, error, timings } = event.data;
+  if (generation !== skyGeneration) {
+    sky && sky.close();
+    return;
+  }
+  loadBadge.hidden = true;
+  if (error) {
+    console.error(error);
+    showError(`배경을 불러오지 못했습니다: ${error}`);
+    return;
+  }
+  const t0 = performance.now();
+  const texture = device.createTexture({
+    size: [sky.width, sky.height],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  device.queue.copyExternalImageToTexture({ source: sky }, { texture }, [sky.width, sky.height]);
+  sky.close();
+  const old = envTexture;
+  envTexture = texture;
+  // Let in-flight frames finish with the old sky before freeing it.
+  device.queue.onSubmittedWorkDone().then(() => old.destroy());
+  stats.lastSkyTimings = { ...timings, uploadMs: performance.now() - t0, size: `${texture.width}x${texture.height}` };
+  updateBackgroundLongitudeOffsetForCurrentView();
+  invalidateSceneCaches();
+  if (!firstSkyLoaded) {
+    firstSkyLoaded = true;
+    splash.classList.add('gone');
+    resetLiveSimulationStartState();
+  }
+};
+
+function resetLiveSimulationStartState() {
+  state.lastTimestamp = performance.now() / 1000;
+  state.sceneTime = 0;
+  state.sceneInterpolationAccumulator = 0;
+  state.renderNextSceneWithoutTimeAdvance = true;
+  stats.frameTimeHistory = [];
+  state.drawFrameIndex = 0;
+  stats.fps = TARGET_FPS;
+  stats.onePercentLowFps = TARGET_FPS;
+  state.lastSceneCamera = null;
+  alignCameraToCurrentAutoHoverStart();
+  invalidateSceneCaches();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Frame loop (draw(in:))
+
+let readbackBusy = false;
+function encodeScenePass(encoder, target, withTimestamps) {
+  const bindGroup = device.createBindGroup({
+    layout: scenePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: sceneUniformBuffer } },
+      { binding: 1, resource: envTexture.createView() },
+      { binding: 2, resource: colorMapTexture.createView() },
+      { binding: 3, resource: clampSampler },
+    ],
+  });
+  const desc = {
+    colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.01, g: 0.02, b: 0.05, a: 1 } }],
+  };
+  if (withTimestamps) desc.timestampWrites = { querySet: timestamp.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
+  const pass = encoder.beginRenderPass(desc);
+  pass.setPipeline(scenePipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.draw(3);
+  pass.end();
+}
+
+function encodeComposite(encoder, previous, current, blend, useInterpolation) {
+  device.queue.writeBuffer(compositeUniformBuffer, 0, new Float32Array([blend, useInterpolation ? 1 : 0, 0, 0]));
+  const bindGroup = device.createBindGroup({
+    layout: compositePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: compositeUniformBuffer } },
+      { binding: 1, resource: previous.createView() },
+      { binding: 2, resource: current.createView() },
+      { binding: 3, resource: clampSampler },
+    ],
+  });
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+  });
+  pass.setPipeline(compositePipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.draw(3);
+  pass.end();
+}
+
+function noteSceneGpuMs(ms) {
+  if (bench.collecting) bench.gpuSamples.push(ms);
+  stats.sceneGpuMs = stats.sceneGpuMs > 0 ? lerp(stats.sceneGpuMs, ms, 0.2) : ms;
+  stats.gpuMs = lerp(stats.gpuMs, ms, 0.18);
+}
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(2, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    invalidateSceneCaches();
+  }
+  drawableWidth = w;
+  drawableHeight = h;
+}
+
+function frame(nowMs) {
+  requestAnimationFrame(frame);
+  if (!firstSkyLoaded) return;
+  resizeCanvas();
+  const now = nowMs / 1000;
+
+  if (state.paused) {
+    // The native view stops drawing while paused; keep the clock from jumping on resume.
+    state.lastTimestamp = now;
+    updateHud(now);
+    return;
+  }
+
+  const displayDelta = state.lastTimestamp > 0 ? Math.max(now - state.lastTimestamp, 1 / 240) : 1 / 60;
+  const simulationStepDelta = Math.min(displayDelta, 0.05);
+  state.lastTimestamp = now;
+  state.drawFrameIndex += 1;
+  recordFrameSample(displayDelta);
+  updateDynamicSceneRenderScale();
+  state.sceneInterpolationAccumulator = Math.min(
+    state.sceneInterpolationAccumulator + displayDelta,
+    Math.max(effectiveSceneRenderStep() * 2.0, displayDelta)
+  );
+  const sceneSize = effectiveSceneTextureSize();
+
+  if (state.sceneHistoryInvalidated) {
+    state.sceneHistoryValidCount = 0;
+    state.currentSceneHistoryIndex = 0;
+    if (state.renderNextSceneWithoutTimeAdvance) state.sceneInterpolationAccumulator = 0;
+    else state.sceneInterpolationAccumulator = Math.max(state.sceneInterpolationAccumulator, effectiveSceneRenderStep());
+  }
+
+  const interpolationRequested = shouldUseFrameInterpolation();
+  const sceneRenderStep = effectiveSceneRenderStep();
+  const shouldRenderScene =
+    state.sceneHistoryInvalidated ||
+    state.sceneHistoryValidCount < 2 ||
+    !interpolationRequested ||
+    state.sceneInterpolationAccumulator >= sceneRenderStep;
+
+  ensureSceneTextures(sceneSize);
+  const encoder = device.createCommandEncoder();
+  let sceneRendered = false;
+  let useTimestamps = false;
+
+  if (shouldRenderScene) {
+    let simDelta;
+    if (state.renderNextSceneWithoutTimeAdvance) {
+      simDelta = 0;
+      state.sceneInterpolationAccumulator = 0;
+      state.renderNextSceneWithoutTimeAdvance = false;
+    } else if (interpolationRequested) {
+      simDelta = Math.max(sceneRenderStep, Math.min(state.sceneInterpolationAccumulator, sceneRenderStep * 1.18));
+      state.sceneInterpolationAccumulator = Math.max(0, state.sceneInterpolationAccumulator - sceneRenderStep);
+    } else {
+      simDelta = simulationStepDelta;
+      state.sceneInterpolationAccumulator = 0;
+    }
+    state.sceneTime += simDelta;
+    const scene = buildScene(simDelta);
+    state.lastSceneCamera = scene;
+    writeSceneUniforms(sceneSize, scene);
+
+    const renderIndex = state.sceneHistoryValidCount === 0 ? state.currentSceneHistoryIndex : 1 - state.currentSceneHistoryIndex;
+    useTimestamps = !!timestamp && !readbackBusy;
+    encodeScenePass(encoder, sceneTextures[renderIndex], useTimestamps);
+    state.currentSceneHistoryIndex = renderIndex;
+    state.sceneHistoryCameras[renderIndex] = scene;
+    state.sceneHistoryValidCount = Math.min(2, Math.max(1, state.sceneHistoryValidCount + 1));
+    state.sceneHistoryInvalidated = false;
+    sceneRendered = true;
+  }
+
+  const cur = state.currentSceneHistoryIndex;
+  const prev = state.sceneHistoryValidCount > 1 ? 1 - cur : cur;
+  const curCam = state.sceneHistoryCameras[cur];
+  const prevCam = state.sceneHistoryCameras[prev];
+  const blend = clamp(state.sceneInterpolationAccumulator / Math.max(sceneRenderStep, 0.0001), 0, 1);
+  const geometryMatches = !!(curCam && prevCam) && sceneMatches(prevCam, curCam, 0.00001);
+  const useInterpolation = interpolationRequested && state.sceneHistoryValidCount > 1 && geometryMatches;
+  encodeComposite(encoder, sceneTextures[prev], sceneTextures[cur], useInterpolation ? blend : 1, useInterpolation);
+
+  let readBuffer = null;
+  if (useTimestamps) {
+    encoder.resolveQuerySet(timestamp.querySet, 0, 2, timestamp.resolveBuffer, 0);
+    readBuffer = timestamp.readBuffers.pop() || device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    encoder.copyBufferToBuffer(timestamp.resolveBuffer, 0, readBuffer, 0, 16);
+  }
+  const submitAt = performance.now();
+  device.queue.submit([encoder.finish()]);
+
+  if (readBuffer) {
+    readbackBusy = true;
+    readBuffer.mapAsync(GPUMapMode.READ).then(() => {
+      const t = new BigUint64Array(readBuffer.getMappedRange());
+      const ms = Number(t[1] - t[0]) / 1e6;
+      readBuffer.unmap();
+      timestamp.readBuffers.push(readBuffer);
+      readbackBusy = false;
+      if (ms > 0 && ms < 1000) noteSceneGpuMs(ms);
+    });
+  } else if (sceneRendered && !timestamp) {
+    device.queue.onSubmittedWorkDone().then(() => noteSceneGpuMs(performance.now() - submitAt));
+  } else if (!sceneRendered) {
+    stats.gpuMs = lerp(stats.gpuMs, 0.15, 0.18);
+  }
+
+  stats.fps = lerp(stats.fps, 1 / Math.max(displayDelta, 0.0001), 0.08);
+  stats.frameMs = lerp(stats.frameMs, displayDelta * 1000, 0.12);
+  if (sceneRendered) stats.sceneRateWindowCount += 1;
+  if (bench.collecting) {
+    bench.frames += 1;
+    if (sceneRendered) bench.sceneFrames += 1;
+  }
+  if (stats.sceneRateWindowStart <= 0) {
+    stats.sceneRateWindowStart = now;
+    stats.sceneRateWindowCount = 0;
+  } else if (now - stats.sceneRateWindowStart >= 0.5) {
+    const measured = stats.sceneRateWindowCount / (now - stats.sceneRateWindowStart);
+    stats.sceneFps = lerp(stats.sceneFps, measured, 0.5);
+    stats.sceneRateWindowStart = now;
+    stats.sceneRateWindowCount = 0;
+  }
+  stats.sceneSize = sceneSize;
+  stats.drawableSize = [drawableWidth, drawableHeight];
+  stats.sceneRenderScale = state.dynamicSceneRenderScale * preset().renderScale;
+  updateHud(now);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// HUD (PerformanceHudView, reduced to an FPS readout)
+
+let lastHudUpdate = 0;
+function updateHud(now) {
+  if (!settings.hudVisible) {
+    hud.hidden = true;
+    return;
+  }
+  hud.hidden = false;
+  if (now - lastHudUpdate < 0.25) return;
+  lastHudUpdate = now;
+  const s = stats;
+  const sz = s.sceneSize || [0, 0];
+  hud.innerHTML =
+    `<div class="hud-main"><b>${s.fps.toFixed(0)}</b> fps <span class="dim">· scene ${s.sceneFps.toFixed(0)} fps</span></div>` +
+    `<div class="dim">${preset().label} · ${sz[0]}×${sz[1]} (${(s.sceneRenderScale || 0).toFixed(2)}x of ${drawableWidth}×${drawableHeight})</div>` +
+    `<div class="dim">GPU scene ${s.sceneGpuMs.toFixed(1)} ms · 1% low ${s.onePercentLowFps.toFixed(0)} fps${state.paused ? ' · 일시정지' : ''}</div>`;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Settings changes (SettingsStore mutations + renderer.updateSettings)
+
+function setAutoHoverEnabled(enabled) {
+  if (settings.followPointer) {
+    leaveFollowMode();
+  } else if (settings.autoHoverEnabled === enabled) {
+    return;
+  }
+  settings.autoHoverEnabled = enabled;
+  // Manual control -> hover keeps the current view (continueHoverFromCurrentView).
+  if (enabled) continueHoverFromCurrentView();
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
+}
+
+// Hands the follow view over to hover/manual control from where the hole is now, so it does not jump.
+function leaveFollowMode() {
+  settings.followPointer = false;
+  const offset = state.lastSceneCamera ? viewForFrameOffset(state.lastSceneCamera.frameOffset) : state.followOffset;
+  state.manualFrameOffset = frameOffsetForView(offset);
+  state.manualFrameTarget = [...state.manualFrameOffset];
+  if (settings.autoHoverEnabled) continueHoverFromCurrentView();
+}
+
+function setFollowPointer(enabled) {
+  if (settings.followPointer === enabled) return;
+  if (enabled) {
+    settings.followPointer = true;
+    const offset = state.lastSceneCamera ? viewForFrameOffset(state.lastSceneCamera.frameOffset) : [0, 0];
+    state.followOffset = offset;
+    state.pointerTarget = [...offset];
+    state.followLean = 0;
+    state.lastPointerSample = null;
+  } else {
+    leaveFollowMode();
+  }
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
+}
+
+function setHoverAngleLocked(locked) {
+  if (locked && !settings.hoverAngleLocked) state.hoverLockedPitch = clamp(state.cameraPitch, -0.58, 0.58);
+  settings.hoverAngleLocked = locked;
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
+}
+
+function setPreset(id) {
+  if (settings.preset === id) return;
+  settings.preset = id;
+  state.dynamicSceneRenderScale = 1.0;
+  stats.sceneGpuMs = 0;
+  stats.gpuMs = 0;
+  state.lastDynamicSceneScaleChangeFrame = state.drawFrameIndex;
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
+}
+
+function setBackground(id) {
+  if (settings.fixedBackgroundID === id) return;
+  settings.fixedBackgroundID = id;
+  saveSettings();
+  requestSky();
+  renderDock();
+}
+
+function orderedBackgroundIDs() {
+  return backgroundTelescopes.flatMap((t) => backgroundCatalog.filter((b) => b.telescope === t).map((b) => b.id));
+}
+
+function stepBackground(step) {
+  const ids = orderedBackgroundIDs();
+  const i = ids.indexOf(settings.fixedBackgroundID);
+  const current = i >= 0 ? i : step > 0 ? -1 : 0;
+  setBackground(ids[(((current + step) % ids.length) + ids.length) % ids.length]);
+}
+
+function nudgeManualFrame(dx, dy) {
+  // Arrow keys switch to manual control first, as NativeMetalView does.
+  if (settings.autoHoverEnabled || settings.followPointer) setAutoHoverEnabled(false);
+  const next = [state.manualFrameTarget[0] + dx * 0.03, state.manualFrameTarget[1] + dy * 0.03];
+  state.manualFrameTarget = [clamp(next[0], -0.45, 0.45), clamp(next[1], -0.42, 0.42)];
+  invalidateSceneCaches();
+}
+
+function setPaused(paused) {
+  state.paused = paused;
+  state.lastTimestamp = performance.now() / 1000;
+  document.body.classList.toggle('paused', paused);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Quick Menu (ComputationPresetDock, reduced)
+
+const telescopeLabels = { general: 'General', webb: 'Webb', hubble: 'Hubble', roman: 'Roman' };
+let pickerOpen = false;
+
+function renderDock() {
+  const bg = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID);
+  dock.querySelector('[data-role=bg-current]').textContent = bg ? bg.label : '';
+  dock.querySelector('[data-role=bg-thumb]').src = bg ? `public/thumbs/${bg.thumb}` : '';
+  for (const chip of dock.querySelectorAll('[data-preset]')) chip.classList.toggle('selected', chip.dataset.preset === settings.preset);
+  dock.querySelector('[data-role=hover]').classList.toggle('selected', settings.autoHoverEnabled && !settings.followPointer);
+  dock.querySelector('[data-role=follow]').classList.toggle('selected', settings.followPointer);
+  dock.querySelector('[data-role=manual]').classList.toggle('selected', !settings.autoHoverEnabled && !settings.followPointer);
+  dock.querySelector('[data-role=angle-lock]').classList.toggle('selected', settings.hoverAngleLocked);
+  dock.querySelector('[data-role=hover-speed]').value = settings.hoverSpeed;
+  dock.querySelector('[data-role=hover-speed-value]').textContent = `${settings.hoverSpeed.toFixed(1)}x`;
+  dock.querySelector('[data-role=brightness]').value = settings.backgroundBrightness;
+  dock.querySelector('[data-role=brightness-value]').textContent = `${settings.backgroundBrightness.toFixed(2)}x`;
+  dock.querySelector('[data-role=hover-row]').classList.toggle('disabled', !settings.autoHoverEnabled || settings.followPointer);
+  const picker = dock.querySelector('[data-role=picker]');
+  picker.hidden = !pickerOpen;
+  for (const card of picker.querySelectorAll('[data-bg]')) card.classList.toggle('selected', card.dataset.bg === settings.fixedBackgroundID);
+}
+
+function buildPicker() {
+  const picker = dock.querySelector('[data-role=picker]');
+  for (const telescope of backgroundTelescopes) {
+    const group = document.createElement('section');
+    group.className = 'picker-group';
+    const h = document.createElement('h3');
+    h.textContent = telescopeLabels[telescope];
+    group.appendChild(h);
+    const grid = document.createElement('div');
+    grid.className = 'picker-grid';
+    for (const entry of backgroundCatalog.filter((b) => b.telescope === telescope)) {
+      const card = document.createElement('button');
+      card.className = 'picker-card';
+      card.dataset.bg = entry.id;
+      card.title = `${entry.label} (${entry.originalWidth}×${entry.originalHeight})`;
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.src = `public/thumbs/${entry.thumb}`;
+      img.alt = '';
+      const label = document.createElement('span');
+      label.textContent = entry.label;
+      card.append(img, label);
+      card.addEventListener('click', () => setBackground(entry.id));
+      grid.appendChild(card);
+    }
+    group.appendChild(grid);
+    picker.appendChild(group);
+  }
+}
+
+function setDockVisible(visible) {
+  dock.hidden = !visible;
+  document.getElementById('dock-scrim').hidden = !visible;
+  if (!visible) pickerOpen = false;
+  renderDock();
+}
+
+function wireDock() {
+  buildPicker();
+  dock.querySelector('[data-role=close]').addEventListener('click', () => setDockVisible(false));
+  dock.querySelector('[data-role=bg-toggle]').addEventListener('click', () => {
+    pickerOpen = !pickerOpen;
+    renderDock();
+  });
+  dock.querySelector('[data-role=bg-prev]').addEventListener('click', () => stepBackground(-1));
+  dock.querySelector('[data-role=bg-next]').addEventListener('click', () => stepBackground(1));
+  for (const chip of dock.querySelectorAll('[data-preset]')) chip.addEventListener('click', () => setPreset(chip.dataset.preset));
+  dock.querySelector('[data-role=hover]').addEventListener('click', () => setAutoHoverEnabled(true));
+  dock.querySelector('[data-role=manual]').addEventListener('click', () => setAutoHoverEnabled(false));
+  dock.querySelector('[data-role=follow]').addEventListener('click', () => setFollowPointer(true));
+  dock.querySelector('[data-role=angle-lock]').addEventListener('click', () => setHoverAngleLocked(!settings.hoverAngleLocked));
+  dock.querySelector('[data-role=hover-speed]').addEventListener('input', (e) => {
+    settings.hoverSpeed = Math.round(Number(e.target.value) * 10) / 10;
+    saveSettings();
+    renderDock();
+  });
+  dock.querySelector('[data-role=brightness]').addEventListener('input', (e) => {
+    settings.backgroundBrightness = clamp(Number(e.target.value), 0.35, 1.8);
+    invalidateSceneCaches();
+    saveSettings();
+    renderDock();
+  });
+  dock.querySelector('[data-role=hud]').addEventListener('click', () => {
+    settings.hudVisible = !settings.hudVisible;
+    saveSettings();
+  });
+  document.getElementById('dock-scrim').addEventListener('click', () => setDockVisible(false));
+  wirePointer();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Mouse / trackpad (InteractiveMTKView mouseDown/mouseDragged/mouseUp, scrollWheel, magnify)
+
+const CLICK_DRAG_TOLERANCE = 5;
+
+// BlackHoleMetalRenderer.dragCamera. `dx`/`dy` are in CSS pixels with +y up, like AppKit view points.
+function dragCamera(dx, dy) {
+  state.cameraYaw -= dx * 0.0072;
+  state.cameraPitch = clamp(state.cameraPitch - dy * 0.0058, -0.72, 0.72);
+  invalidateSceneCaches();
+}
+
+// SettingsStore.adjustCameraZoom, with the per-event step clamp from NativeMetalView's zoomChanged.
+function adjustCameraZoom(delta) {
+  const step = clamp(delta, -0.16, 0.16);
+  const next = clamp(settings.cameraZoom + step, 0.32, 3.0);
+  if (next === settings.cameraZoom) return;
+  settings.cameraZoom = next;
+  invalidateSceneCaches();
+  saveSettingsSoon();
+}
+
+let saveTimer = 0;
+function saveSettingsSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveSettings, 300);
+}
+
+function wirePointer() {
+  let gesture = null; // { id, start: [x, y], last: [x, y], dragged }
+
+  // Follow mode: a mouse steers by hovering; touch and pen steer while the finger is down.
+  window.addEventListener('pointermove', (e) => {
+    if (!settings.followPointer) return;
+    if (e.pointerType === 'mouse' || (gesture && e.pointerId === gesture.id)) setPointerTarget(e.clientX, e.clientY);
+  });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || gesture) return;
+    canvas.setPointerCapture(e.pointerId);
+    gesture = { id: e.pointerId, start: [e.clientX, e.clientY], last: [e.clientX, e.clientY], dragged: false };
+    if (settings.followPointer && e.pointerType !== 'mouse') setPointerTarget(e.clientX, e.clientY);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!gesture || e.pointerId !== gesture.id) return;
+    const dx = e.clientX - gesture.last[0];
+    const dy = e.clientY - gesture.last[1];
+    gesture.last = [e.clientX, e.clientY];
+    if (!gesture.dragged) {
+      if (Math.hypot(e.clientX - gesture.start[0], e.clientY - gesture.start[1]) <= CLICK_DRAG_TOLERANCE) return;
+      gesture.dragged = true;
+      // Follow mode: dragging only moves the hole (the window listener above), it does not rotate the view.
+      if (settings.followPointer) return;
+      canvas.classList.add('dragging');
+      // The native app only rotates in manual control; a drag here switches to it, as the arrow keys do.
+      if (settings.autoHoverEnabled) setAutoHoverEnabled(false);
+      // Apply the movement that crossed the tolerance so the view doesn't jump behind the pointer.
+      dragCamera(e.clientX - gesture.start[0], -(e.clientY - gesture.start[1]));
+      return;
+    }
+    if (settings.followPointer) return;
+    dragCamera(dx, -dy);
+  });
+
+  const endGesture = (e, cancelled) => {
+    if (!gesture || e.pointerId !== gesture.id) return;
+    const wasClick = !cancelled && !gesture.dragged;
+    if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    canvas.classList.remove('dragging');
+    gesture = null;
+    // A click without a drag opens the Quick Menu (surfaceClicked).
+    if (wasClick) setDockVisible(true);
+  };
+  canvas.addEventListener('pointerup', (e) => endGesture(e, false));
+  canvas.addEventListener('pointercancel', (e) => endGesture(e, true));
+  canvas.addEventListener('lostpointercapture', (e) => endGesture(e, true));
+
+  // Scroll zooms; a trackpad pinch arrives in Chrome as a wheel event with ctrlKey set.
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
+      const deltaY = e.deltaY * unit;
+      if (e.ctrlKey) {
+        // Chrome reports pinch as deltaY ≈ -100 x magnification; native uses -magnification * 0.42.
+        adjustCameraZoom(deltaY * 0.0042);
+      } else {
+        // Browser deltaY is the negated NSEvent.scrollingDeltaY; native uses scrollingDeltaY * 0.0028.
+        adjustCameraZoom(-deltaY * 0.0028);
+      }
+    },
+    { passive: false }
+  );
+  // Safari sends pinch as gesture events instead.
+  let lastGestureScale = 1;
+  canvas.addEventListener('gesturestart', (e) => {
+    e.preventDefault();
+    lastGestureScale = 1;
+  });
+  canvas.addEventListener('gesturechange', (e) => {
+    e.preventDefault();
+    adjustCameraZoom(-(e.scale - lastGestureScale) * 0.42);
+    lastGestureScale = e.scale;
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Keyboard (NativeMetalView.keyDown)
+
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target instanceof HTMLInputElement && e.key !== 'Escape') return;
+  switch (e.key) {
+    case 'Escape':
+      setDockVisible(dock.hidden);
+      break;
+    case ']':
+      stepBackground(1);
+      break;
+    case '[':
+      stepBackground(-1);
+      break;
+    case 'ArrowLeft':
+      nudgeManualFrame(-1, 0);
+      break;
+    case 'ArrowRight':
+      nudgeManualFrame(1, 0);
+      break;
+    case 'ArrowDown':
+      nudgeManualFrame(0, -1);
+      break;
+    case 'ArrowUp':
+      nudgeManualFrame(0, 1);
+      break;
+    case ' ':
+      setPaused(!state.paused);
+      break;
+    case 'a':
+    case 'A':
+      // From follow mode, A goes to hover (not manual), like the Hover chip.
+      setAutoHoverEnabled(settings.followPointer || !settings.autoHoverEnabled);
+      break;
+    case 'f':
+    case 'F':
+      setFollowPointer(!settings.followPointer);
+      break;
+    case 'c':
+    case 'C':
+      state.manualFrameTarget = [0, 0];
+      invalidateSceneCaches();
+      break;
+    case 'Tab':
+      settings.hudVisible = !settings.hudVisible;
+      saveSettings();
+      break;
+    default:
+      return;
+  }
+  e.preventDefault();
+});
+
+// ---------------------------------------------------------------------------------------------------
+
+async function main() {
+  try {
+    await initGPU();
+  } catch (error) {
+    console.error(error);
+    showError(String(error.message || error));
+    return;
+  }
+  if (params.get('hud') === '0') settings.hudVisible = false;
+  wireDock();
+  setDockVisible(false);
+  resizeCanvas();
+  requestSky();
+  requestAnimationFrame(frame);
+  if (params.get('bench') === '1') runBench();
+}
+
+async function runBench() {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  while (!firstSkyLoaded) await wait(100);
+  const seconds = Number(params.get('seconds') || 6);
+  const results = [];
+  const median = (a) => {
+    const s = [...a].sort((x, y) => x - y);
+    return s.length ? s[Math.floor(s.length / 2)] : 0;
+  };
+  for (const presetId of ['light', 'medium']) {
+    for (const scale of [null, 1.0, 0.9, 0.75, 0.6, 0.5]) {
+      setPreset(presetId);
+      bench.fixedScale = scale;
+      await wait(1500);
+      bench.gpuSamples = [];
+      bench.frames = 0;
+      bench.sceneFrames = 0;
+      bench.collecting = true;
+      const t0 = performance.now();
+      await wait(seconds * 1000);
+      bench.collecting = false;
+      const elapsed = (performance.now() - t0) / 1000;
+      results.push({
+        preset: presetId,
+        mode: scale === null ? 'adaptive (app default)' : `fixed scale ${scale}`,
+        renderScale: +(state.dynamicSceneRenderScale * preset().renderScale).toFixed(3),
+        sceneSize: stats.sceneSize.join('x'),
+        displayFps: +(bench.frames / elapsed).toFixed(1),
+        sceneFps: +(bench.sceneFrames / elapsed).toFixed(1),
+        sceneGpuMsMedian: +median(bench.gpuSamples).toFixed(2),
+        sceneGpuMsP90: +([...bench.gpuSamples].sort((a, b) => a - b)[Math.floor(bench.gpuSamples.length * 0.9)] || 0).toFixed(2),
+      });
+    }
+  }
+  const report = {
+    userAgent: navigator.userAgent,
+    adapter: stats.adapterInfo,
+    drawable: `${drawableWidth}x${drawableHeight}`,
+    devicePixelRatio: window.devicePixelRatio,
+    gpuTiming: stats.gpuTimingSource,
+    sky: stats.lastSkyTimings,
+    results,
+  };
+  window.__bhBench = report;
+  await fetch('/bench-result', { method: 'POST', body: JSON.stringify(report) }).catch(() => {});
+}
+
+main();

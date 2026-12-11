@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blackhole (Web)</title>
+  <link rel="stylesheet" href="src/style.css">
+  <script type="module" src="src/main.js"></script>
+</head>
+<body>
+  <canvas id="scene" aria-label="블랙홀 시뮬레이션"></canvas>
+
+  <div id="hud" class="hud" aria-live="off"></div>
+  <div id="load-badge" class="load-badge" hidden></div>
+
+  <div id="splash" class="splash" aria-hidden="true">
+    <div class="splash-mark"></div>
+    <div class="splash-title">Blackhole</div>
+  </div>
+
+  <div id="error" class="error" hidden>
+    <strong>실행할 수 없습니다</strong>
+    <pre class="error-text"></pre>
+  </div>
+
+  <div id="dock-scrim" class="dock-scrim" hidden></div>
+  <div id="dock" class="dock" role="dialog" aria-label="Quick Menu" hidden>
+    <header class="dock-header">
+      <span class="dock-title">Quick Menu</span>
+      <button class="pill" data-role="hud" title="FPS 표시 (Tab)">FPS</button>
+      <button class="close" data-role="close" aria-label="닫기">✕</button>
+    </header>
+
+    <section class="dock-section">
+      <h2>배경</h2>
+      <div class="bg-row">
+        <button class="bg-current" data-role="bg-toggle">
+          <img data-role="bg-thumb" alt="">
+          <span data-role="bg-current"></span>
+          <span class="chev">▾</span>
+        </button>
+        <button class="chip icon" data-role="bg-prev" title="이전 배경 ([)">‹</button>
+        <button class="chip icon" data-role="bg-next" title="다음 배경 (])">›</button>
+      </div>
+      <div class="picker" data-role="picker" hidden></div>
+    </section>
+
+    <section class="dock-section">
+      <h2>계산량</h2>
+      <div class="row">
+        <button class="chip" data-preset="light">Light</button>
+        <button class="chip" data-preset="medium">Medium</button>
+      </div>
+    </section>
+
+    <section class="dock-section">
+      <h2>시점</h2>
+      <div class="row">
+        <button class="chip" data-role="hover">호버</button>
+        <button class="chip" data-role="follow" title="블랙홀이 마우스(터치)를 따라오고, 위치에 따라 보는 각도가 바뀝니다 (F)">마우스 따라가기</button>
+        <button class="chip" data-role="manual">수동 조작</button>
+      </div>
+      <div class="row" data-role="hover-row">
+        <button class="chip" data-role="angle-lock">시야각 고정</button>
+        <span class="label">호버 속도</span>
+        <input type="range" min="0.2" max="4" step="0.1" data-role="hover-speed">
+        <span class="value" data-role="hover-speed-value"></span>
+      </div>
+    </section>
+
+    <section class="dock-section">
+      <h2>밝기</h2>
+      <div class="row">
+        <input type="range" min="0.35" max="1.8" step="0.01" data-role="brightness">
+        <span class="value" data-role="brightness-value"></span>
+      </div>
+    </section>
+
+    <footer class="dock-keys">
+      드래그 시점 회전 · 스크롤/핀치 확대 · ←↑↓→ 블랙홀 이동 · [ ] 배경 · Space 일시정지 · A 호버 · F 마우스 따라가기 · C 가운데로 · Tab FPS · Esc 메뉴
+    </footer>
+  </div>
+</body>
+</html>
