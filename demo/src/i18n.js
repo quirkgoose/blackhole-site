@@ -1,0 +1,105 @@
+// UI strings. English is the default; Korean is picked in the Quick Menu or with ?lang=ko.
+
+const strings = {
+  en: {
+    canvasLabel: 'Black hole simulation',
+    cannotRun: 'Cannot run',
+    close: 'Close',
+    background: 'Background',
+    prevBackground: 'Previous background ([)',
+    nextBackground: 'Next background (])',
+    quality: 'Quality',
+    view: 'View',
+    hover: 'Hover',
+    follow: 'Follow Pointer',
+    followHelp: 'The black hole follows the mouse (or your finger) and the viewing angle changes with its position (F)',
+    manual: 'Manual',
+    angleLock: 'Lock Angle',
+    hoverSpeed: 'Hover speed',
+    brightness: 'Brightness',
+    display: 'Display',
+    fps: 'FPS',
+    fpsHelp: 'Frame rate readout (Tab)',
+    photoInfo: 'Photo Info',
+    photoInfoHelp: 'Title and credit of the background photo (I)',
+    language: 'Language',
+    keys:
+      'Drag to rotate · Scroll/pinch to zoom · ←↑↓→ move the hole · [ ] background · Space pause · A hover · F follow pointer · C center · Tab FPS · I photo info · Esc menu',
+    touchKeys: 'Drag to rotate · Pinch to zoom · Tap to open this menu',
+    paused: 'paused',
+    loading: 'Loading background… {label}',
+    downloading: 'Downloading {label}{share}',
+    resizing: 'Resizing {label}…',
+    downloadFailed: 'Could not load {label}',
+    fallback: 'Could not load {label}; showing {fallback} instead',
+    firstDownload: 'Downloads {size} once',
+    noWebGPU: 'This browser does not support WebGPU. Open it in Chrome 113+, Edge, or Safari 26+.',
+    noAdapter: 'No WebGPU adapter was found.',
+    deviceLost: 'The GPU device was lost: {message}',
+    shaderError: 'WGSL compile error:',
+    telescope: { general: 'General', webb: 'Webb', hubble: 'Hubble', roman: 'Roman' },
+  },
+  ko: {
+    canvasLabel: '블랙홀 시뮬레이션',
+    cannotRun: '실행할 수 없습니다',
+    close: '닫기',
+    background: '배경',
+    prevBackground: '이전 배경 ([)',
+    nextBackground: '다음 배경 (])',
+    quality: '계산량',
+    view: '시점',
+    hover: '호버',
+    follow: '마우스 따라가기',
+    followHelp: '블랙홀이 마우스(손가락)를 따라오고, 위치에 따라 보는 각도가 바뀝니다 (F)',
+    manual: '수동 조작',
+    angleLock: '시야각 고정',
+    hoverSpeed: '호버 속도',
+    brightness: '밝기',
+    display: '표시',
+    fps: 'FPS',
+    fpsHelp: '프레임 속도 표시 (Tab)',
+    photoInfo: '사진 정보',
+    photoInfoHelp: '배경 사진의 제목과 크레딧 (I)',
+    language: '언어',
+    keys:
+      '드래그 시점 회전 · 스크롤/핀치 확대 · ←↑↓→ 블랙홀 이동 · [ ] 배경 · Space 일시정지 · A 호버 · F 마우스 따라가기 · C 가운데로 · Tab FPS · I 사진 정보 · Esc 메뉴',
+    touchKeys: '드래그 시점 회전 · 두 손가락 오므리기/벌리기 확대·축소 · 탭하면 이 메뉴',
+    paused: '일시정지',
+    loading: '배경 불러오는 중… {label}',
+    downloading: '원본 받는 중… {label}{share}',
+    resizing: '크기 맞추는 중… {label}',
+    downloadFailed: '{label}을(를) 불러오지 못했습니다',
+    fallback: '{label}을(를) 불러오지 못해 {fallback}을(를) 대신 보여줍니다',
+    firstDownload: '처음 한 번 {size} 받기',
+    noWebGPU: '이 브라우저는 WebGPU를 지원하지 않습니다. Chrome 113 이상, Edge, Safari 26 이상에서 열어 주세요.',
+    noAdapter: 'WebGPU 어댑터를 찾지 못했습니다.',
+    deviceLost: 'GPU 장치가 사라졌습니다: {message}',
+    shaderError: 'WGSL 컴파일 오류:',
+    telescope: { general: 'General', webb: 'Webb', hubble: 'Hubble', roman: 'Roman' },
+  },
+};
+
+export const languages = ['en', 'ko'];
+let current = 'en';
+
+export function setLanguage(language) {
+  current = strings[language] ? language : 'en';
+  document.documentElement.lang = current;
+}
+
+export function language() {
+  return current;
+}
+
+export function t(key, vars) {
+  const value = strings[current][key] ?? strings.en[key] ?? key;
+  if (!vars || typeof value !== 'string') return value;
+  return value.replace(/\{(\w+)\}/g, (_, name) => (vars[name] ?? ''));
+}
+
+// Fills every [data-i18n] text, [data-i18n-title] tooltip and [data-i18n-label] aria-label in the page.
+export function translatePage(root = document) {
+  for (const el of root.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
+  for (const el of root.querySelectorAll('[data-i18n-title]')) el.title = t(el.dataset.i18nTitle);
+  for (const el of root.querySelectorAll('[data-i18n-label]')) el.setAttribute('aria-label', t(el.dataset.i18nLabel));
+}

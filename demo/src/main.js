@@ -4,6 +4,7 @@
 
 import { sceneShader, compositeShader } from './shaders.js';
 import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
+import { languages, setLanguage, t, translatePage } from './i18n.js';
 
 // ---------------------------------------------------------------------------------------------------
 // Settings (SettingsStore.swift)
@@ -54,7 +55,9 @@ function loadSettings() {
     hoverSpeed: 0.6,
     backgroundBrightness: 1.0,
     fixedBackgroundID: 'pillars-of-creation',
-    hudVisible: true,
+    hudVisible: false,
+    photoInfoVisible: true,
+    language: 'en',
     cameraZoom: DEFAULT_CAMERA_ZOOM,
   };
   let saved = {};
@@ -68,6 +71,8 @@ function loadSettings() {
   if (params.has('bg')) s.fixedBackgroundID = params.get('bg');
   if (params.has('hover')) s.autoHoverEnabled = params.get('hover') !== '0';
   if (params.has('follow')) s.followPointer = params.get('follow') !== '0';
+  if (params.has('lang')) s.language = params.get('lang');
+  if (!languages.includes(s.language)) s.language = 'en';
   if (!PRESETS[s.preset]) s.preset = 'light';
   if (!backgroundCatalog.some((b) => b.id === s.fixedBackgroundID)) s.fixedBackgroundID = 'pillars-of-creation';
   s.hoverSpeed = clamp(Number(s.hoverSpeed) || 1, 0.2, 4.0);
@@ -77,6 +82,7 @@ function loadSettings() {
 }
 
 const settings = loadSettings();
+setLanguage(settings.language);
 function saveSettings() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
@@ -122,10 +128,16 @@ const loadBadge = document.getElementById('load-badge');
 const errorBox = document.getElementById('error');
 const dock = document.getElementById('dock');
 
+// Fades the splash out, then removes it so its pulsing mark stops compositing over the scene.
+function hideSplash() {
+  splash.classList.add('gone');
+  setTimeout(() => (splash.hidden = true), 700);
+}
+
 function showError(message) {
   errorBox.hidden = false;
   errorBox.querySelector('.error-text').textContent = message;
-  splash.classList.add('gone');
+  hideSplash();
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -539,10 +551,10 @@ function buildColorMapData() {
 
 async function initGPU() {
   if (!navigator.gpu) {
-    throw new Error('이 브라우저는 WebGPU를 지원하지 않습니다. Chrome 113 이상(또는 Edge)에서 열어 주세요.');
+    throw new Error(t('noWebGPU'));
   }
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) throw new Error('WebGPU 어댑터를 찾지 못했습니다.');
+  if (!adapter) throw new Error(t('noAdapter'));
   const info = adapter.info || {};
   stats.adapterInfo = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' / ');
   const features = [];
@@ -553,7 +565,7 @@ async function initGPU() {
     requiredFeatures: features,
     requiredLimits: { maxTextureDimension2D: maxTextureEdge },
   });
-  device.lost.then((info) => showError(`GPU 장치가 사라졌습니다: ${info.message}`));
+  device.lost.then((info) => showError(t('deviceLost', { message: info.message })));
 
   context = canvas.getContext('webgpu');
   canvasFormat = navigator.gpu.getPreferredCanvasFormat();
@@ -567,7 +579,7 @@ async function initGPU() {
   for (const m of [sceneModule, compositeModule]) {
     const info = await m.getCompilationInfo();
     const errors = info.messages.filter((x) => x.type === 'error');
-    if (errors.length) throw new Error('WGSL 컴파일 오류:\n' + errors.map((e) => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
+    if (errors.length) throw new Error(t('shaderError') + '\n' + errors.map((e) => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
   }
 
   scenePipeline = device.createRenderPipeline({
@@ -685,7 +697,7 @@ function requestSky() {
   const entry = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID) || backgroundCatalog[0];
   skyGeneration += 1;
   skyEntry = entry;
-  showBadge(`배경 불러오는 중… ${entry.label}`);
+  showBadge(t('loading', { label: entry.label }));
   skyWorker.postMessage({
     generation: skyGeneration,
     id: entry.id,
@@ -706,31 +718,40 @@ skyWorker.onmessage = (event) => {
   if (progress) {
     const entry = skyEntry;
     if (progress.phase === 'resize') {
-      showBadge(`크기 맞추는 중… ${entry.label}`);
+      showBadge(t('resizing', { label: entry.label }));
     } else {
       const total = progress.total || backgroundDownloadBytes(entry);
       const share = total ? ` ${megabytes(progress.loaded)} / ${megabytes(total)}` : '';
-      showBadge(`원본 받는 중… ${entry.label}${share}`);
+      showBadge(t('downloading', { label: entry.label, share }));
     }
     return;
   }
   loadBadge.hidden = true;
   if (error) {
     console.error(error);
-    if (!firstSkyLoaded) {
-      showError(`배경을 불러오지 못했습니다: ${error}`);
-      return;
-    }
-    // Keep the current sky and point the menu back at it.
-    showBadge(`받지 못했습니다: ${skyEntry.label} (${error})`, 6);
+    const failed = skyEntry;
     if (shownBackgroundID) {
+      // Keep the current sky and point the menu back at it; the message goes away on its own.
+      showBadge(t('downloadFailed', { label: failed.label }), 5);
       settings.fixedBackgroundID = shownBackgroundID;
       saveSettings();
       renderDock();
+      return;
     }
+    // Nothing on screen yet: fall back to a photo the site hosts itself, so the app still starts.
+    const fallback = backgroundCatalog.find((b) => b.hosted && b.id !== failed.id);
+    if (fallback) {
+      settings.fixedBackgroundID = fallback.id;
+      requestSky();
+      showBadge(t('fallback', { label: failed.label, fallback: fallback.label }), 6);
+      renderDock();
+      return;
+    }
+    showError(`${t('downloadFailed', { label: failed.label })}: ${error}`);
     return;
   }
   shownBackgroundID = skyEntry.id;
+  saveSettings();
   const t0 = performance.now();
   const texture = device.createTexture({
     size: [sky.width, sky.height],
@@ -748,9 +769,10 @@ skyWorker.onmessage = (event) => {
   invalidateSceneCaches();
   if (!firstSkyLoaded) {
     firstSkyLoaded = true;
-    splash.classList.add('gone');
+    hideSplash();
     resetLiveSimulationStartState();
   }
+  renderPhotoInfo();
 };
 
 function resetLiveSimulationStartState() {
@@ -977,7 +999,7 @@ function updateHud(now) {
   hud.innerHTML =
     `<div class="hud-main"><b>${s.fps.toFixed(0)}</b> fps <span class="dim">· scene ${s.sceneFps.toFixed(0)} fps</span></div>` +
     `<div class="dim">${preset().label} · ${sz[0]}×${sz[1]} (${(s.sceneRenderScale || 0).toFixed(2)}x of ${drawableWidth}×${drawableHeight})</div>` +
-    `<div class="dim">GPU scene ${s.sceneGpuMs.toFixed(1)} ms · 1% low ${s.onePercentLowFps.toFixed(0)} fps${state.paused ? ' · 일시정지' : ''}</div>`;
+    `<div class="dim">GPU scene ${s.sceneGpuMs.toFixed(1)} ms · 1% low ${s.onePercentLowFps.toFixed(0)} fps${state.paused ? ` · ${t('paused')}` : ''}</div>`;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1079,7 +1101,6 @@ function setPaused(paused) {
 // ---------------------------------------------------------------------------------------------------
 // Quick Menu (ComputationPresetDock, reduced)
 
-const telescopeLabels = { general: 'General', webb: 'Webb', hubble: 'Hubble', roman: 'Roman' };
 let pickerOpen = false;
 
 function renderDock() {
@@ -1099,6 +1120,10 @@ function renderDock() {
   dock.querySelector('[data-role=brightness]').value = settings.backgroundBrightness;
   dock.querySelector('[data-role=brightness-value]').textContent = `${settings.backgroundBrightness.toFixed(2)}x`;
   dock.querySelector('[data-role=hover-row]').classList.toggle('disabled', !settings.autoHoverEnabled || settings.followPointer);
+  dock.querySelector('[data-role=hud]').classList.toggle('selected', settings.hudVisible);
+  dock.querySelector('[data-role=photo-info]').classList.toggle('selected', settings.photoInfoVisible);
+  for (const chip of dock.querySelectorAll('[data-language]')) chip.classList.toggle('selected', chip.dataset.language === settings.language);
+  dock.querySelector('[data-role=keys]').textContent = t(HANDHELD ? 'touchKeys' : 'keys');
   const picker = dock.querySelector('[data-role=picker]');
   picker.hidden = !pickerOpen;
   for (const card of picker.querySelectorAll('[data-bg]')) card.classList.toggle('selected', card.dataset.bg === settings.fixedBackgroundID);
@@ -1110,7 +1135,7 @@ function buildPicker() {
     const group = document.createElement('section');
     group.className = 'picker-group';
     const h = document.createElement('h3');
-    h.textContent = telescopeLabels[telescope];
+    h.textContent = t('telescope')[telescope];
     group.appendChild(h);
     const grid = document.createElement('div');
     grid.className = 'picker-grid';
@@ -1119,7 +1144,7 @@ function buildPicker() {
       card.className = 'picker-card';
       card.dataset.bg = entry.id;
       const bytes = backgroundDownloadBytes(entry);
-      card.title = `${entry.label}\n© ${entry.credit}${bytes ? `\n처음 한 번 원본 ${megabytes(bytes)} 받기` : ''}`;
+      card.title = `${entry.label}\n© ${entry.credit}${bytes ? `\n${t('firstDownload', { size: megabytes(bytes) })}` : ''}`;
       const img = document.createElement('img');
       img.loading = 'lazy';
       img.decoding = 'async';
@@ -1134,6 +1159,42 @@ function buildPicker() {
     group.appendChild(grid);
     picker.appendChild(group);
   }
+}
+
+function setHudVisible(visible) {
+  settings.hudVisible = visible;
+  saveSettings();
+  renderDock();
+}
+
+const photoInfo = document.getElementById('photo-info');
+function renderPhotoInfo() {
+  const bg = backgroundCatalog.find((b) => b.id === shownBackgroundID);
+  photoInfo.hidden = !settings.photoInfoVisible || !bg;
+  if (!bg) return;
+  photoInfo.querySelector('[data-role=photo-title]').textContent = `${bg.label} · ${t('telescope')[bg.telescope]}`;
+  const credit = photoInfo.querySelector('[data-role=photo-credit]');
+  credit.textContent = `© ${bg.credit}`;
+  credit.href = bg.page;
+}
+
+function setPhotoInfoVisible(visible) {
+  settings.photoInfoVisible = visible;
+  saveSettings();
+  renderPhotoInfo();
+  renderDock();
+}
+
+function setUILanguage(language) {
+  if (settings.language === language) return;
+  settings.language = language;
+  setLanguage(language);
+  saveSettings();
+  translatePage();
+  dock.querySelector('[data-role=picker]').replaceChildren();
+  buildPicker();
+  renderDock();
+  renderPhotoInfo();
 }
 
 function setDockVisible(visible) {
@@ -1168,10 +1229,9 @@ function wireDock() {
     saveSettings();
     renderDock();
   });
-  dock.querySelector('[data-role=hud]').addEventListener('click', () => {
-    settings.hudVisible = !settings.hudVisible;
-    saveSettings();
-  });
+  dock.querySelector('[data-role=hud]').addEventListener('click', () => setHudVisible(!settings.hudVisible));
+  dock.querySelector('[data-role=photo-info]').addEventListener('click', () => setPhotoInfoVisible(!settings.photoInfoVisible));
+  for (const chip of dock.querySelectorAll('[data-language]')) chip.addEventListener('click', () => setUILanguage(chip.dataset.language));
   document.getElementById('dock-scrim').addEventListener('click', () => setDockVisible(false));
   wirePointer();
 }
@@ -1206,6 +1266,47 @@ function saveSettingsSoon() {
 
 function wirePointer() {
   let gesture = null; // { id, start: [x, y], last: [x, y], dragged }
+  // Touch pinch: every finger on the canvas, and the finger spread when the pinch last moved.
+  const touches = new Map();
+  let pinchSpread = 0;
+  // After a pinch, lifting the remaining finger must not count as a tap (which opens the menu).
+  let touchSequenceHadPinch = false;
+  const spread = () => {
+    const [a, b] = [...touches.values()];
+    return Math.hypot(a[0] - b[0], a[1] - b[1]);
+  };
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse') return;
+    touches.set(e.pointerId, [e.clientX, e.clientY]);
+    if (touches.size === 2) {
+      // Second finger: the one-finger drag (or tap) becomes a pinch.
+      touchSequenceHadPinch = true;
+      pinchSpread = spread();
+      if (gesture) {
+        if (canvas.hasPointerCapture(gesture.id)) canvas.releasePointerCapture(gesture.id);
+        canvas.classList.remove('dragging');
+        gesture = null;
+      }
+    }
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!touches.has(e.pointerId)) return;
+    touches.set(e.pointerId, [e.clientX, e.clientY]);
+    if (touches.size !== 2 || pinchSpread <= 0) return;
+    const next = spread();
+    if (next <= 0) return;
+    // Fingers together (pinch in) zooms out, so the black hole gets smaller; apart zooms in.
+    adjustCameraZoom(-Math.log(next / pinchSpread) * 0.9);
+    pinchSpread = next;
+  });
+  const liftTouch = (e) => {
+    if (!touches.delete(e.pointerId)) return;
+    if (touches.size < 2) pinchSpread = 0;
+    if (touches.size === 0) setTimeout(() => (touchSequenceHadPinch = false), 0);
+  };
+  canvas.addEventListener('pointerup', liftTouch);
+  canvas.addEventListener('pointercancel', liftTouch);
 
   // Follow mode: a mouse steers by hovering; touch and pen steer while the finger is down.
   window.addEventListener('pointermove', (e) => {
@@ -1214,7 +1315,7 @@ function wirePointer() {
   });
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || gesture) return;
+    if (e.button !== 0 || gesture || touches.size > 1) return;
     canvas.setPointerCapture(e.pointerId);
     gesture = { id: e.pointerId, start: [e.clientX, e.clientY], last: [e.clientX, e.clientY], dragged: false };
     if (settings.followPointer && e.pointerType !== 'mouse') setPointerTarget(e.clientX, e.clientY);
@@ -1243,7 +1344,7 @@ function wirePointer() {
 
   const endGesture = (e, cancelled) => {
     if (!gesture || e.pointerId !== gesture.id) return;
-    const wasClick = !cancelled && !gesture.dragged;
+    const wasClick = !cancelled && !gesture.dragged && !touchSequenceHadPinch;
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     canvas.classList.remove('dragging');
     gesture = null;
@@ -1273,12 +1374,16 @@ function wirePointer() {
   );
   // Safari sends pinch as gesture events instead.
   let lastGestureScale = 1;
+  // iOS Safari ignores user-scalable=no; without this a pinch on the menu zooms the whole page.
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
+  // iOS Safari sends these for touch pinches too, which the pointer handler above already zooms.
   canvas.addEventListener('gesturestart', (e) => {
     e.preventDefault();
     lastGestureScale = 1;
   });
   canvas.addEventListener('gesturechange', (e) => {
     e.preventDefault();
+    if (touches.size > 0) return;
     adjustCameraZoom(-(e.scale - lastGestureScale) * 0.42);
     lastGestureScale = e.scale;
   });
@@ -1330,8 +1435,11 @@ window.addEventListener('keydown', (e) => {
       invalidateSceneCaches();
       break;
     case 'Tab':
-      settings.hudVisible = !settings.hudVisible;
-      saveSettings();
+      setHudVisible(!settings.hudVisible);
+      break;
+    case 'i':
+    case 'I':
+      setPhotoInfoVisible(!settings.photoInfoVisible);
       break;
     default:
       return;
@@ -1342,6 +1450,7 @@ window.addEventListener('keydown', (e) => {
 // ---------------------------------------------------------------------------------------------------
 
 async function main() {
+  translatePage();
   try {
     await initGPU();
   } catch (error) {
@@ -1349,7 +1458,7 @@ async function main() {
     showError(String(error.message || error));
     return;
   }
-  if (params.get('hud') === '0') settings.hudVisible = false;
+  if (params.has('hud')) settings.hudVisible = params.get('hud') !== '0';
   wireDock();
   setDockVisible(false);
   resizeCanvas();

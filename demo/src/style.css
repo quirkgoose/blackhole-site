@@ -332,3 +332,44 @@ body.paused::after {
   color: rgba(255, 255, 255, 0.8);
   text-decoration: underline;
 }
+
+/* Background title and credit (background description overlay) */
+.photo-info {
+  position: fixed;
+  left: 12px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  max-width: min(520px, calc(100vw - 24px));
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.42);
+  border: 1px solid var(--hairline);
+  backdrop-filter: blur(6px);
+  font-size: 12px;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.85);
+}
+.photo-info-title {
+  font-weight: 600;
+}
+.photo-info-credit {
+  display: block;
+  color: rgba(255, 255, 255, 0.55);
+  text-decoration: none;
+}
+.photo-info-credit:hover {
+  text-decoration: underline;
+}
+.hud {
+  top: max(10px, env(safe-area-inset-top));
+}
+.load-badge {
+  bottom: auto;
+  /* Below the FPS readout, clear of the photo info in the bottom-left corner. */
+  top: calc(max(10px, env(safe-area-inset-top)) + 64px);
+  max-width: calc(100vw - 24px);
+  text-align: center;
+}
+
+[hidden] {
+  display: none !important;
+}
