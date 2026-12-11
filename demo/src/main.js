@@ -50,7 +50,7 @@ function loadSettings() {
     hoverAngleLocked: true,
     hoverSpeed: 0.6,
     backgroundBrightness: 1.0,
-    fixedBackgroundID: 'andromeda-galaxy',
+    fixedBackgroundID: 'pillars-of-creation',
     hudVisible: true,
     cameraZoom: DEFAULT_CAMERA_ZOOM,
   };
@@ -66,7 +66,7 @@ function loadSettings() {
   if (params.has('hover')) s.autoHoverEnabled = params.get('hover') !== '0';
   if (params.has('follow')) s.followPointer = params.get('follow') !== '0';
   if (!PRESETS[s.preset]) s.preset = 'light';
-  if (!backgroundCatalog.some((b) => b.id === s.fixedBackgroundID)) s.fixedBackgroundID = 'andromeda-galaxy';
+  if (!backgroundCatalog.some((b) => b.id === s.fixedBackgroundID)) s.fixedBackgroundID = 'pillars-of-creation';
   s.hoverSpeed = clamp(Number(s.hoverSpeed) || 1, 0.2, 4.0);
   s.backgroundBrightness = clamp(Number(s.backgroundBrightness) || 1, 0.35, 1.8);
   s.cameraZoom = clamp(Number(s.cameraZoom) || DEFAULT_CAMERA_ZOOM, 0.32, 3.0);

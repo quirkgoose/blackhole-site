@@ -1,18 +1,9 @@
 // Generated from SimulationSettings.backgroundCatalog (SettingsStore.swift) by hand-run script; sizes from sips.
 // originalWidth/Height are the bundled assets (the native app sizes its sky from them); width/height are the
 // browser copies in public/bg (long edge capped at 8192 px by scripts/prepare-assets.sh).
+// Andromeda and Sun are left out: they contain third-party data the app does not redistribute
+// (docs/selling-checklist.md); the native app downloads them from the source on request.
 export const backgroundCatalog = [
-  {
-    "id": "andromeda-galaxy",
-    "label": "Andromeda Galaxy",
-    "telescope": "hubble",
-    "file": "andromeda-galaxy.jpg",
-    "thumb": "andromeda-galaxy-thumb.jpg",
-    "originalWidth": 4096,
-    "originalHeight": 1309,
-    "width": 4096,
-    "height": 1309
-  },
   {
     "id": "cartwheel-galaxy-webb",
     "label": "Cartwheel Galaxy",
@@ -188,17 +179,6 @@ export const backgroundCatalog = [
     "originalHeight": 3240,
     "width": 6480,
     "height": 3240
-  },
-  {
-    "id": "general-sun",
-    "label": "The Sun",
-    "telescope": "general",
-    "file": "general-sun.jpg",
-    "thumb": "general-sun-thumb.jpg",
-    "originalWidth": 4000,
-    "originalHeight": 2000,
-    "width": 4000,
-    "height": 2000
   },
   {
     "id": "general-jupiter",
