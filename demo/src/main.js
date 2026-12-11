@@ -38,6 +38,9 @@ const DEFAULT_CAMERA_ZOOM = 1.89;
 const TARGET_FPS = 60;
 
 const params = new URLSearchParams(location.search);
+// Phones and tablets: a 4096-wide sky (32 MB) instead of 8192 (128 MB), so the tab is not killed for
+// memory, and the smaller download of each background.
+const HANDHELD = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 1100;
 const STORAGE_KEY = 'blackhole-web-settings-v1';
 
 function loadSettings() {
@@ -545,8 +548,7 @@ async function initGPU() {
   const features = [];
   if (adapter.features.has('timestamp-query')) features.push('timestamp-query');
   // Phones and tablets: a 4096-wide sky (32 MB) instead of 8192 (128 MB), so the tab is not killed for memory.
-  const handheld = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 1100;
-  maxTextureEdge = Math.min(adapter.limits.maxTextureDimension2D, handheld ? 4096 : 8192);
+  maxTextureEdge = Math.min(adapter.limits.maxTextureDimension2D, HANDHELD ? 4096 : 8192);
   device = await adapter.requestDevice({
     requiredFeatures: features,
     requiredLimits: { maxTextureDimension2D: maxTextureEdge },
@@ -652,35 +654,83 @@ function writeSceneUniforms(size, scene) {
 const skyWorker = new Worker(new URL('./sky-worker.js', import.meta.url), { type: 'module' });
 let skyGeneration = 0;
 let firstSkyLoaded = false;
+let skyEntry = null;
+// The background actually on screen, to fall back to when a download fails.
+let shownBackgroundID = null;
+let badgeTimer = 0;
+
+function backgroundSourceURL(entry) {
+  if (entry.hosted) return new URL(`../public/bg/${entry.hosted}`, import.meta.url).href;
+  // Desktop takes the full-size file when there is one; phones keep the smaller one.
+  return !HANDHELD && entry.srcHD ? entry.srcHD : entry.src;
+}
+
+function backgroundDownloadBytes(entry) {
+  if (entry.hosted) return 0;
+  return !HANDHELD && entry.srcHD ? entry.bytesHD : entry.bytes;
+}
+
+function megabytes(bytes) {
+  return `${(bytes / 1e6).toFixed(bytes >= 1e7 ? 0 : 1)} MB`;
+}
+
+function showBadge(text, seconds) {
+  clearTimeout(badgeTimer);
+  loadBadge.hidden = false;
+  loadBadge.textContent = text;
+  if (seconds) badgeTimer = setTimeout(() => (loadBadge.hidden = true), seconds * 1000);
+}
 
 function requestSky() {
   const entry = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID) || backgroundCatalog[0];
   skyGeneration += 1;
-  // effectiveSingleBackgroundEnvironmentWidth: max(original width, 6144), capped by the GPU limit (8192 here).
-  const envWidth = Math.min(Math.max(entry.originalWidth, 6144), maxTextureEdge);
-  loadBadge.hidden = false;
-  loadBadge.textContent = `배경 로드 중… ${entry.label}`;
+  skyEntry = entry;
+  showBadge(`배경 불러오는 중… ${entry.label}`);
   skyWorker.postMessage({
     generation: skyGeneration,
-    url: new URL(`../public/bg/${entry.file}`, import.meta.url).href,
-    envWidth,
-    imageWidth: entry.width,
-    imageHeight: entry.height,
+    id: entry.id,
+    url: backgroundSourceURL(entry),
+    // Long edge kept after resizing: a cover-filled photo is drawn up to the sky width, so keep that much.
+    maxEdge: maxTextureEdge,
+    maxTextureEdge,
+    fit: entry.fit || 'cover',
   });
 }
 
 skyWorker.onmessage = (event) => {
-  const { generation, sky, error, timings } = event.data;
+  const { generation, sky, error, timings, progress } = event.data;
   if (generation !== skyGeneration) {
     sky && sky.close();
+    return;
+  }
+  if (progress) {
+    const entry = skyEntry;
+    if (progress.phase === 'resize') {
+      showBadge(`크기 맞추는 중… ${entry.label}`);
+    } else {
+      const total = progress.total || backgroundDownloadBytes(entry);
+      const share = total ? ` ${megabytes(progress.loaded)} / ${megabytes(total)}` : '';
+      showBadge(`원본 받는 중… ${entry.label}${share}`);
+    }
     return;
   }
   loadBadge.hidden = true;
   if (error) {
     console.error(error);
-    showError(`배경을 불러오지 못했습니다: ${error}`);
+    if (!firstSkyLoaded) {
+      showError(`배경을 불러오지 못했습니다: ${error}`);
+      return;
+    }
+    // Keep the current sky and point the menu back at it.
+    showBadge(`받지 못했습니다: ${skyEntry.label} (${error})`, 6);
+    if (shownBackgroundID) {
+      settings.fixedBackgroundID = shownBackgroundID;
+      saveSettings();
+      renderDock();
+    }
     return;
   }
+  shownBackgroundID = skyEntry.id;
   const t0 = performance.now();
   const texture = device.createTexture({
     size: [sky.width, sky.height],
@@ -1035,7 +1085,10 @@ let pickerOpen = false;
 function renderDock() {
   const bg = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID);
   dock.querySelector('[data-role=bg-current]').textContent = bg ? bg.label : '';
-  dock.querySelector('[data-role=bg-thumb]').src = bg ? `public/thumbs/${bg.thumb}` : '';
+  dock.querySelector('[data-role=bg-thumb]').src = bg ? bg.thumb : '';
+  const credit = dock.querySelector('[data-role=bg-credit]');
+  credit.textContent = bg ? `© ${bg.credit}` : '';
+  credit.href = bg ? bg.page : '#';
   for (const chip of dock.querySelectorAll('[data-preset]')) chip.classList.toggle('selected', chip.dataset.preset === settings.preset);
   dock.querySelector('[data-role=hover]').classList.toggle('selected', settings.autoHoverEnabled && !settings.followPointer);
   dock.querySelector('[data-role=follow]').classList.toggle('selected', settings.followPointer);
@@ -1065,11 +1118,12 @@ function buildPicker() {
       const card = document.createElement('button');
       card.className = 'picker-card';
       card.dataset.bg = entry.id;
-      card.title = `${entry.label} (${entry.originalWidth}×${entry.originalHeight})`;
+      const bytes = backgroundDownloadBytes(entry);
+      card.title = `${entry.label}\n© ${entry.credit}${bytes ? `\n처음 한 번 원본 ${megabytes(bytes)} 받기` : ''}`;
       const img = document.createElement('img');
       img.loading = 'lazy';
       img.decoding = 'async';
-      img.src = `public/thumbs/${entry.thumb}`;
+      img.src = entry.thumb;
       img.alt = '';
       const label = document.createElement('span');
       label.textContent = entry.label;

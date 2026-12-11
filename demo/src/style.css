@@ -316,3 +316,19 @@ body.paused::after {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.6);
 }
+
+.bg-credit {
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.55);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bg-credit:hover {
+  color: rgba(255, 255, 255, 0.8);
+  text-decoration: underline;
+}
