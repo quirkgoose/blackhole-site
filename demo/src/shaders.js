@@ -33,6 +33,11 @@ struct Uniforms {
   diskPhaseOffset: f32,
   backgroundExposure: f32,
   backgroundLongitudeOffset: f32,
+  // Follow mode: envTex holds the photo itself, pinned flat to the screen behind the hole.
+  photoMode: f32,
+  photoAspect: f32,
+  photoContain: f32,
+  _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -135,6 +140,53 @@ fn singleBackgroundDisplay(dir: vec3f) -> vec3f {
   let uv = clamp(projectSingleBackgroundUV(dir), vec2f(0.0), vec2f(1.0));
   let sky = max(textureSampleLevel(envTex, clampSampler, uv, 0.0).rgb, vec3f(0.0));
   return clamp(max(sky * u.backgroundExposure, vec3f(0.0)), vec3f(0.0), vec3f(1.0));
+}
+
+fn mirrorUnit(x: f32) -> f32 {
+  let t = fract(x * 0.5) * 2.0;
+  return 1.0 - abs(t - 1.0);
+}
+
+// Photo mode: where on the screen the escaping ray points, by inverting the primary-ray formula in
+// blackHoleFragment. An undeflected ray lands back on its own pixel, so the photo stays still and only
+// the hole's lensing moves across it. Rays bent past ~77 degrees keep moving outward linearly instead of
+// running off to infinity, and the photo is mirrored at its edges so strongly bent light still finds sky.
+fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
+  let ray = normalize(dir);
+  let side = vec2f(-dot(ray, u.right), dot(ray, u.up));
+  let sideLength = length(side);
+  let theta = atan2(sideLength, dot(ray, u.forward));
+  let thetaLimit = 1.35;
+  let limitTan = tan(thetaLimit);
+  var radius = tan(min(theta, thetaLimit));
+  if (theta > thetaLimit) {
+    radius = limitTan + (theta - thetaLimit) * (1.0 + limitTan * limitTan);
+  }
+  let direction = select(vec2f(0.0), side / sideLength, sideLength > 1e-6);
+  let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+  var screen = direction * radius / u.fovScale;
+  screen.x /= aspect;
+  screen += 0.5 + u.frameOffset;
+  // Screen (y up) to photo texture coordinates (y down), aspect-filled ("cover") or letterboxed ("contain").
+  let screenUV = vec2f(screen.x, 1.0 - screen.y);
+  let wider = u.photoAspect > aspect;
+  var scale = vec2f(1.0);
+  if (u.photoContain > 0.5) {
+    scale = select(vec2f(aspect / u.photoAspect, 1.0), vec2f(1.0, u.photoAspect / aspect), wider);
+    scale = scale * 1.06;
+  } else {
+    scale = select(vec2f(1.0, u.photoAspect / aspect), vec2f(aspect / u.photoAspect, 1.0), wider);
+  }
+  var uv = 0.5 + (screenUV - 0.5) * scale;
+  if (u.photoContain > 0.5) {
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
+      return vec3f(0.0);
+    }
+  } else {
+    uv = vec2f(mirrorUnit(uv.x), mirrorUnit(uv.y));
+  }
+  let sky = max(textureSampleLevel(envTex, clampSampler, uv, 0.0).rgb, vec3f(0.0));
+  return clamp(sky * u.backgroundExposure, vec3f(0.0), vec3f(1.0));
 }
 
 fn accel(h2: f32, pos: vec3f) -> vec3f {
@@ -423,7 +475,11 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   // composeSingleBackgroundResult
   var backgroundDisplay = vec3f(0.0);
   if (!result.captured) {
-    backgroundDisplay = singleBackgroundDisplay(normalize(result.ray));
+    if (u.photoMode > 0.5) {
+      backgroundDisplay = photoBackgroundDisplay(result.ray);
+    } else {
+      backgroundDisplay = singleBackgroundDisplay(normalize(result.ray));
+    }
   }
   let emissiveDisplay = webToneMap(result.color);
   return vec4f(clamp(backgroundDisplay + emissiveDisplay, vec3f(0.0), vec3f(1.0)), 1.0);

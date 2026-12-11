@@ -8,36 +8,67 @@
 const CACHE_NAME = 'blackhole-bg-v1';
 
 self.onmessage = async (event) => {
-  const { generation, id, url, maxEdge, maxTextureEdge, fit } = event.data;
+  // urls: the preferred source first, then smaller copies to fall back on. layout "photo" returns the
+  // shrunk photo itself (follow mode draws it flat behind the hole) instead of the sky panorama.
+  const { generation, id, urls, maxEdge, maxTextureEdge, fit, layout } = event.data;
   const post = (message, transfer) => self.postMessage({ generation, ...message }, transfer || []);
   try {
     const t0 = performance.now();
-    const cacheKey = `https://cache.blackhole.invalid/${encodeURIComponent(id)}/${maxEdge}?src=${encodeURIComponent(url)}`;
+    const keyFor = (url) => `https://cache.blackhole.invalid/${encodeURIComponent(id)}/${maxEdge}?src=${encodeURIComponent(url)}`;
     const cache = await openCache();
     let photo = null; // ImageBitmap, long edge <= maxEdge
     let downloaded = 0;
     let fromCache = false;
+    let usedFallback = false;
 
-    const cached = cache ? await cache.match(cacheKey) : null;
-    if (cached) {
-      try {
-        photo = await createImageBitmap(await cached.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-        fromCache = true;
-      } catch {
-        await cache.delete(cacheKey);
-      }
-    }
+    // A copy already resized from the preferred source wins; a fallback copy is only reused when the
+    // preferred one fails again, so one bad connection does not leave the small copy for good.
+    photo = await fromCacheStore(cache, keyFor(urls[0]));
+    fromCache = !!photo;
     const t1 = performance.now();
 
-    if (!photo) {
-      post({ progress: { phase: 'download', loaded: 0, total: 0 } });
-      const blob = await download(url, (loaded, total) => post({ progress: { phase: 'download', loaded, total } }));
-      downloaded = blob.size;
-      post({ progress: { phase: 'resize', loaded: downloaded, total: downloaded } });
-      photo = await decodeShrunk(blob, maxEdge);
-      if (cache) storeInCache(cache, cacheKey, photo).catch(() => {});
+    let lastError = null;
+    for (let i = 0; !photo && i < urls.length; i++) {
+      const url = urls[i];
+      if (i > 0) {
+        photo = await fromCacheStore(cache, keyFor(url));
+        if (photo) {
+          fromCache = true;
+          usedFallback = true;
+          break;
+        }
+      }
+      // Two tries per source: phone connections drop large downloads now and then.
+      for (let attempt = 0; attempt < 2 && !photo; attempt++) {
+        try {
+          post({ progress: { phase: 'download', loaded: 0, total: 0 } });
+          const blob = await download(url, (loaded, total) => post({ progress: { phase: 'download', loaded, total } }));
+          downloaded = blob.size;
+          post({ progress: { phase: 'resize', loaded: downloaded, total: downloaded } });
+          photo = await decodeShrunk(blob, maxEdge);
+          usedFallback = i > 0;
+          if (cache) storeInCache(cache, keyFor(url), photo).catch(() => {});
+        } catch (error) {
+          lastError = error;
+          console.warn(`sky ${id}: ${url} failed (try ${attempt + 1}):`, error);
+        }
+      }
     }
+    if (!photo) throw lastError || new Error('no source');
     const t2 = performance.now();
+
+    if (layout === 'photo') {
+      const photoSize = `${photo.width}x${photo.height}`;
+      post(
+        {
+          sky: photo,
+          layout: 'photo',
+          timings: { source: fromCache ? 'cache' : 'network', usedFallback, downloadedMB: +(downloaded / 1e6).toFixed(1), photo: photoSize, totalMs: t2 - t0 },
+        },
+        [photo]
+      );
+      return;
+    }
 
     // effectiveSingleBackgroundEnvironmentWidth: max(photo width, 6144), capped by the GPU limit.
     const width = Math.min(Math.max(photo.width, 6144), maxTextureEdge);
@@ -82,8 +113,10 @@ self.onmessage = async (event) => {
     post(
       {
         sky,
+        layout: 'sky',
         timings: {
           source: fromCache ? 'cache' : 'network',
+          usedFallback,
           downloadedMB: +(downloaded / 1e6).toFixed(1),
           photo: photoSize,
           cacheMs: t1 - t0,
@@ -99,6 +132,17 @@ self.onmessage = async (event) => {
   }
 };
 
+async function fromCacheStore(cache, key) {
+  const cached = cache ? await cache.match(key) : null;
+  if (!cached) return null;
+  try {
+    return await createImageBitmap(await cached.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+  } catch {
+    await cache.delete(key);
+    return null;
+  }
+}
+
 async function openCache() {
   try {
     return self.caches ? await self.caches.open(CACHE_NAME) : null;
@@ -107,8 +151,30 @@ async function openCache() {
   }
 }
 
+// Gives up when no bytes arrive for STALL_MS, so a hung connection moves on to the next try.
+const STALL_MS = 20000;
 async function download(url, onProgress) {
-  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
+  const controller = new AbortController();
+  let stallTimer = setTimeout(() => controller.abort(), STALL_MS);
+  const alive = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => controller.abort(), STALL_MS);
+  };
+  try {
+    return await downloadWith(url, controller.signal, (loaded, total) => {
+      alive();
+      onProgress(loaded, total);
+    });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error(`timed out: ${url}`);
+    throw error;
+  } finally {
+    clearTimeout(stallTimer);
+  }
+}
+
+async function downloadWith(url, signal, onProgress) {
+  const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal });
   if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
   const total = Number(response.headers.get('content-length')) || 0;
   if (!response.body) return response.blob();

@@ -314,7 +314,8 @@ function buildFollowScene(dt, distance) {
   const step = dt > 0 && state.lastFollowUpdate > 0 ? Math.min(Math.max(now - state.lastFollowUpdate, 0), 0.25) : 0;
   state.lastFollowUpdate = now;
   const [tx, ty] = state.pointerTarget;
-  const positionBlend = 1 - Math.exp(-step / 0.3);
+  // Slow drift toward the pointer, over a second or two.
+  const positionBlend = 1 - Math.exp(-step / 1.1);
   state.followOffset = [
     state.followOffset[0] + (tx - state.followOffset[0]) * positionBlend,
     state.followOffset[1] + (ty - state.followOffset[1]) * positionBlend,
@@ -595,7 +596,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 
@@ -629,7 +630,9 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(32);
+const uniformData = new Float32Array(36);
+// What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
+const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
   const p = preset();
   const u = uniformData;
@@ -657,6 +660,9 @@ function writeSceneUniforms(size, scene) {
   u[29] = state.diskPhaseOffset;
   u[30] = settings.backgroundBrightness;
   u[31] = state.backgroundLongitudeOffset;
+  u[32] = envLayout.photo ? 1 : 0;
+  u[33] = envLayout.aspect;
+  u[34] = envLayout.contain ? 1 : 0;
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
 
@@ -675,6 +681,18 @@ function backgroundSourceURL(entry) {
   if (entry.hosted) return new URL(`../public/bg/${entry.hosted}`, import.meta.url).href;
   // Desktop takes the full-size file when there is one; phones keep the smaller one.
   return !HANDHELD && entry.srcHD ? entry.srcHD : entry.src;
+}
+
+// The preferred source, then smaller copies to fall back on when it will not load: the regular file for a
+// full-size one, and the ESA "screen" size (1280 px) for ESA CDN images.
+function backgroundSourceURLs(entry) {
+  const urls = [backgroundSourceURL(entry)];
+  if (entry.hosted) return urls;
+  if (!urls.includes(entry.src)) urls.push(entry.src);
+  if (/^https:\/\/cdn\.esa(webb|hubble)\.org\/archives\/images\/publicationjpg\//.test(entry.src)) {
+    urls.push(entry.src.replace('/publicationjpg/', '/screen/'));
+  }
+  return urls;
 }
 
 function backgroundDownloadBytes(entry) {
@@ -701,7 +719,8 @@ function requestSky() {
   skyWorker.postMessage({
     generation: skyGeneration,
     id: entry.id,
-    url: backgroundSourceURL(entry),
+    urls: backgroundSourceURLs(entry),
+    layout: settings.followPointer ? 'photo' : 'sky',
     // Long edge kept after resizing: a cover-filled photo is drawn up to the sky width, so keep that much.
     maxEdge: maxTextureEdge,
     maxTextureEdge,
@@ -710,7 +729,7 @@ function requestSky() {
 }
 
 skyWorker.onmessage = (event) => {
-  const { generation, sky, error, timings, progress } = event.data;
+  const { generation, sky, error, timings, progress, layout } = event.data;
   if (generation !== skyGeneration) {
     sky && sky.close();
     return;
@@ -759,6 +778,9 @@ skyWorker.onmessage = (event) => {
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
   device.queue.copyExternalImageToTexture({ source: sky }, { texture }, [sky.width, sky.height]);
+  envLayout.photo = layout === 'photo';
+  envLayout.aspect = sky.width / Math.max(sky.height, 1);
+  envLayout.contain = skyEntry.fit === 'contain';
   sky.close();
   const old = envTexture;
   envTexture = texture;
@@ -1026,6 +1048,7 @@ function leaveFollowMode() {
   state.manualFrameOffset = frameOffsetForView(offset);
   state.manualFrameTarget = [...state.manualFrameOffset];
   if (settings.autoHoverEnabled) continueHoverFromCurrentView();
+  if (firstSkyLoaded) requestSky();
 }
 
 function setFollowPointer(enabled) {
@@ -1037,6 +1060,8 @@ function setFollowPointer(enabled) {
     state.pointerTarget = [...offset];
     state.followLean = 0;
     state.lastPointerSample = null;
+    // Follow mode shows the photo flat behind the hole; the other modes go back to the sky panorama.
+    if (firstSkyLoaded) requestSky();
   } else {
     leaveFollowMode();
   }
@@ -1392,17 +1417,36 @@ function wirePointer() {
 // ---------------------------------------------------------------------------------------------------
 // Keyboard (NativeMetalView.keyDown)
 
+const shortcutKeys = {
+  Escape: 'Escape',
+  Tab: 'Tab',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  ']': 'BracketRight',
+  '[': 'BracketLeft',
+  ' ': 'Space',
+  a: 'KeyA',
+  f: 'KeyF',
+  c: 'KeyC',
+  i: 'KeyI',
+};
+
 window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.target instanceof HTMLInputElement && e.key !== 'Escape') return;
-  switch (e.key) {
+  // The typed character first, then the physical key (e.code), so the shortcuts also work while a Korean
+  // (or any other) input source turns A into ㅁ.
+  const key = shortcutKeys[e.key] || shortcutKeys[e.key.toLowerCase()] || e.code;
+  switch (key) {
     case 'Escape':
       setDockVisible(dock.hidden);
       break;
-    case ']':
+    case 'BracketRight':
       stepBackground(1);
       break;
-    case '[':
+    case 'BracketLeft':
       stepBackground(-1);
       break;
     case 'ArrowLeft':
@@ -1417,28 +1461,24 @@ window.addEventListener('keydown', (e) => {
     case 'ArrowUp':
       nudgeManualFrame(0, 1);
       break;
-    case ' ':
+    case 'Space':
       setPaused(!state.paused);
       break;
-    case 'a':
-    case 'A':
+    case 'KeyA':
       // From follow mode, A goes to hover (not manual), like the Hover chip.
       setAutoHoverEnabled(settings.followPointer || !settings.autoHoverEnabled);
       break;
-    case 'f':
-    case 'F':
+    case 'KeyF':
       setFollowPointer(!settings.followPointer);
       break;
-    case 'c':
-    case 'C':
+    case 'KeyC':
       state.manualFrameTarget = [0, 0];
       invalidateSceneCaches();
       break;
     case 'Tab':
       setHudVisible(!settings.hudVisible);
       break;
-    case 'i':
-    case 'I':
+    case 'KeyI':
       setPhotoInfoVisible(!settings.photoInfoVisible);
       break;
     default:
