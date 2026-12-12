@@ -42,6 +42,13 @@ struct Uniforms {
   bodyA: vec4f,
   bodyB: vec4f,
   bodyC: vec4f,
+  // Three-body disk gas (three-body.js gasState): disk outer radius (in each hole's radii) and brightness
+  // per hole, and the gas stream: curve control points p0, p1, p2 with width (p0.w) and intensity (p1.w).
+  diskOuters: vec4f,
+  diskGains: vec4f,
+  streamP0: vec4f,
+  streamP1: vec4f,
+  streamP2: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -221,7 +228,7 @@ struct DiskState {
 };
 
 // outerLimit: the disk's outer radius (u.diskOuterRadius, or smaller for the three-body holes).
-fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32) -> DiskState {
+fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32) -> DiskState {
   var state = stateIn;
   // Black hole: diskInnerFloor = horizon * 1.08.
   let innerRadius = max(u.diskInnerRadius, kEventHorizonRadius * 1.08);
@@ -284,7 +291,7 @@ fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32
     recedeMask * 0.38
   );
   let beaming = pow(clamp(dopplerFactor, 0.52, 2.25), 2.8);
-  let emissive = density * u.diskLit * abs(noiseValue) * beaming;
+  let emissive = density * u.diskLit * abs(noiseValue) * beaming * gain;
   state.color += dopplerTint * emissive * state.alpha;
   state.alpha *= 1.0 - clamp(emissive * 0.000018, 0.0, 0.16);
   return state;
@@ -387,11 +394,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0);
       }
     }
 
@@ -441,7 +448,6 @@ fn accelAroundMass(pos: vec3f, ray: vec3f, center: vec4f) -> vec3f {
 
 // Each three-body hole's own frame: centred on it, in units of its Schwarzschild radius, and tilted a
 // little (a different way for each hole) so the three disks do not all lie in one plane.
-const kThreeBodyDiskOuter = 6.5;
 fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
   var tilts = array<vec2f, 3>(vec2f(0.30, 0.10), vec2f(-0.24, -0.16), vec2f(0.12, 0.26));
   let tilt = tilts[index];
@@ -460,6 +466,46 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 // distance to its disk slab limits the step, and past 60 radii from every hole (and leaving them) the
 // rest of the bending is added in closed form. Each hole carries its own accretion disk.
 const kThreeBodyTailRadii = 60.0;
+
+// The gas stream as a polyline through its curve (a quadratic Bezier through streamP0..P2).
+const kStreamSegments = 6;
+struct StreamHit {
+  distance: f32,
+  along: f32,
+};
+fn streamPoint(t: f32) -> vec3f {
+  let s = 1.0 - t;
+  return u.streamP0.xyz * (s * s) + u.streamP1.xyz * (2.0 * s * t) + u.streamP2.xyz * (t * t);
+}
+fn nearestOnStream(pos: vec3f) -> StreamHit {
+  var hit: StreamHit;
+  hit.distance = 1e6;
+  hit.along = 0.0;
+  var a = streamPoint(0.0);
+  for (var k = 1; k <= kStreamSegments; k++) {
+    let b = streamPoint(f32(k) / f32(kStreamSegments));
+    let ab = b - a;
+    let t = clamp(dot(pos - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+    let d = length(pos - (a + ab * t));
+    if (d < hit.distance) {
+      hit.distance = d;
+      hit.along = (f32(k - 1) + t) / f32(kStreamSegments);
+    }
+    a = b;
+  }
+  return hit;
+}
+
+// Glowing gas in the stream around a point: thin and dense where it leaves the donor, spreading as it
+// falls in, with clumps moving along it toward the accretor.
+fn streamDensity(hit: StreamHit, width: f32) -> f32 {
+  let w = width * (0.6 + 0.8 * hit.along);
+  let core = exp(-2.0 * (hit.distance * hit.distance) / (w * w));
+  let ends = smoothstep(0.0, 0.08, hit.along) * (1.0 - smoothstep(0.82, 1.0, hit.along));
+  let clumps = 0.55 + 0.45 * snoise(vec3f(hit.along * 9.0 - u.time * 1.6, hit.distance / w * 1.5, 0.37));
+  return u.streamP1.w * core * ends * clumps;
+}
+
 fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var bodies = array<vec4f, 3>(u.bodyA, u.bodyB, u.bodyC);
   var pos = startPos;
@@ -470,8 +516,16 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   disk.alpha = 1.0;
   // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
   var closest = 1000.0;
-  let diskReach = kThreeBodyDiskOuter * 1.25;
+  var outers = array<f32, 3>(u.diskOuters.x, u.diskOuters.y, u.diskOuters.z);
+  var gains = array<f32, 3>(u.diskGains.x, u.diskGains.y, u.diskGains.z);
   let slabHalfHeight = u.diskHeight * 1.8;
+  // The stream, if any: rays only look for it inside a sphere around it.
+  let streamOn = u.streamP1.w > 0.01;
+  let streamWidth = u.streamP0.w;
+  let streamCenter = (u.streamP0.xyz + u.streamP1.xyz + u.streamP2.xyz) / 3.0;
+  let streamBound = max(max(length(u.streamP0.xyz - streamCenter), length(u.streamP1.xyz - streamCenter)),
+    length(u.streamP2.xyz - streamCenter)) + streamWidth * 4.0;
+  let streamColor = textureSampleLevel(colorMap, clampSampler, vec2f(0.35, 0.5), 0.0).rgb * vec3f(1.0, 0.9, 0.8);
   for (var i = 0; i < kMaxTraceSteps; i++) {
     var nearest = 1e6;
     var nearestRadii = 1e6;
@@ -488,13 +542,20 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       if (distance < mass) {
         captured = true;
       }
-      if (distance < diskReach * mass) {
+      if (distance < outers[b] * 1.25 * mass) {
         let localPos = threeBodyLocal(pos, bodies[b], b);
-        let toDisk = max(abs(localPos.y) - slabHalfHeight, length(localPos.xz) - kThreeBodyDiskOuter * 1.1);
+        let toDisk = max(abs(localPos.y) - slabHalfHeight, length(localPos.xz) - outers[b] * 1.1);
         stepLimit = min(stepLimit, max(0.3, toDisk * 0.8) * mass);
         sampleDisk[b] = toDisk < 0.5;
       }
       leaving = leaving && dot(relative, direction) > 0.0;
+    }
+    var nearStream = false;
+    if (streamOn && length(pos - streamCenter) < streamBound) {
+      // Same as the disks: long steps up to the stream, short ones inside it.
+      let hit = nearestOnStream(pos);
+      stepLimit = min(stepLimit, max(streamWidth * 0.25, (hit.distance - streamWidth * 2.5) * 0.8));
+      nearStream = hit.distance < streamWidth * 2.5;
     }
     if (captured || disk.alpha < 0.02) {
       break;
@@ -534,10 +595,16 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       let localStart = threeBodyLocal(previousPos, bodies[b], b);
       let localEnd = threeBodyLocal(pos, bodies[b], b);
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
-      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, kThreeBodyDiskOuter, u.diskHeight, stepLength / mass);
+      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, outers[b], u.diskHeight, stepLength / mass);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter);
+        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b]);
       }
+    }
+    if (nearStream) {
+      let density = streamDensity(nearestOnStream((previousPos + pos) * 0.5), streamWidth);
+      let amount = density * length(pos - previousPos) / streamWidth;
+      disk.color += streamColor * amount * 5.0 * disk.alpha;
+      disk.alpha *= 1.0 - clamp(amount * 0.12, 0.0, 0.3);
     }
   }
   let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +
