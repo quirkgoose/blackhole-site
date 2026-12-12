@@ -43,18 +43,19 @@ struct Uniforms {
   bodyB: vec4f,
   bodyC: vec4f,
   // Three-body disk gas (three-body.js gasState): disk outer radius (in each hole's radii) and brightness
-  // per hole, and the gas stream: curve control points p0, p1, p2 with width (p0.w) and intensity (p1.w).
+  // per hole, and the torn-off gas: its density grids (gasFine, gasCoarse) cover the box from -gasHalf.xyz
+  // to +gasHalf.xyz (scene units); gasHalf.w is 1 when there is any gas.
   diskOuters: vec4f,
   diskGains: vec4f,
-  streamP0: vec4f,
-  streamP1: vec4f,
-  streamP2: vec4f,
+  gasHalf: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var envTex: texture_2d<f32>;
 @group(0) @binding(2) var colorMap: texture_2d<f32>;
 @group(0) @binding(3) var clampSampler: sampler;
+@group(0) @binding(4) var gasFine: texture_3d<f32>;
+@group(0) @binding(5) var gasCoarse: texture_3d<f32>;
 
 const kPi = 3.141592653589793;
 const kEventHorizonRadius = 1.0;
@@ -178,8 +179,10 @@ fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
   var screen = direction * radius / u.fovScale;
   screen.x /= aspect;
   screen += 0.5 + u.frameOffset;
-  // Screen (y up) to photo texture coordinates (y down), aspect-filled ("cover") or letterboxed ("contain").
-  let screenUV = vec2f(screen.x, 1.0 - screen.y);
+  // To photo texture coordinates, aspect-filled ("cover") or letterboxed ("contain"). The composite pass
+  // shows this pass's texture flipped vertically (its uv.y = 0 at the bottom samples row 0), so screen.y
+  // here grows toward the bottom of the display, as the photo's v does.
+  let screenUV = screen;
   let wider = u.photoAspect > aspect;
   var scale = vec2f(1.0);
   if (u.photoContain > 0.5) {
@@ -467,46 +470,14 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 // rest of the bending is added in closed form. Each hole carries its own accretion disk.
 const kThreeBodyTailRadii = 60.0;
 
-// The gas stream as a polyline through its curve (a quadratic Bezier through streamP0..P2).
-const kStreamSegments = 6;
-struct StreamHit {
-  distance: f32,
-  along: f32,
-};
-fn streamPoint(t: f32) -> vec3f {
-  let s = 1.0 - t;
-  return u.streamP0.xyz * (s * s) + u.streamP1.xyz * (2.0 * s * t) + u.streamP2.xyz * (t * t);
-}
-fn nearestOnStream(pos: vec3f) -> StreamHit {
-  var hit: StreamHit;
-  hit.distance = 1e6;
-  hit.along = 0.0;
-  var a = streamPoint(0.0);
-  // The count comes from a uniform (streamP2.w is always 0) so the compiler cannot unroll the loop:
-  // unrolled, it made every three-body frame about 50% slower in the native port, stream or not.
-  let segments = kStreamSegments + i32(u.streamP2.w);
-  for (var k = 1; k <= segments; k++) {
-    let b = streamPoint(f32(k) / f32(segments));
-    let ab = b - a;
-    let t = clamp(dot(pos - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
-    let d = length(pos - (a + ab * t));
-    if (d < hit.distance) {
-      hit.distance = d;
-      hit.along = (f32(k - 1) + t) / f32(segments);
-    }
-    a = b;
-  }
-  return hit;
-}
-
-// Glowing gas in the stream around a point: thin and dense where it leaves the donor, spreading as it
-// falls in, with clumps moving along it toward the accretor.
-fn streamDensity(hit: StreamHit, width: f32) -> f32 {
-  let w = width * (0.6 + 0.8 * hit.along);
-  let core = exp(-2.0 * (hit.distance * hit.distance) / (w * w));
-  let ends = smoothstep(0.0, 0.08, hit.along) * (1.0 - smoothstep(0.82, 1.0, hit.along));
-  let clumps = 0.55 + 0.45 * snoise(vec3f(hit.along * 9.0 - u.time * 1.6, hit.distance / w * 1.5, 0.37));
-  return u.streamP1.w * core * ends * clumps;
+// Torn-off gas (three-body.js): a density grid over a box around the holes, and a coarse grid marking
+// where there is any, so rays take long steps through empty space and short ones through gas. The grid
+// is coarse (a cell is about half a scene unit), so noise adds the filaments a real stream would show.
+const kGasGridCells = vec3f(96.0, 64.0, 48.0);
+const kGasEmission = 1.6;
+const kGasAbsorption = 0.2;
+fn gasGridCoord(pos: vec3f) -> vec3f {
+  return pos / u.gasHalf.xyz * 0.5 + 0.5;
 }
 
 fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
@@ -522,13 +493,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var outers = array<f32, 3>(u.diskOuters.x, u.diskOuters.y, u.diskOuters.z);
   var gains = array<f32, 3>(u.diskGains.x, u.diskGains.y, u.diskGains.z);
   let slabHalfHeight = u.diskHeight * 1.8;
-  // The stream, if any: rays only look for it inside a sphere around it.
-  let streamOn = u.streamP1.w > 0.01;
-  let streamWidth = u.streamP0.w;
-  let streamCenter = (u.streamP0.xyz + u.streamP1.xyz + u.streamP2.xyz) / 3.0;
-  let streamBound = max(max(length(u.streamP0.xyz - streamCenter), length(u.streamP1.xyz - streamCenter)),
-    length(u.streamP2.xyz - streamCenter)) + streamWidth * 4.0;
-  let streamColor = textureSampleLevel(colorMap, clampSampler, vec2f(0.35, 0.5), 0.0).rgb * vec3f(1.0, 0.9, 0.8);
+  let gasOn = u.gasHalf.w > 0.5;
   for (var i = 0; i < kMaxTraceSteps; i++) {
     var nearest = 1e6;
     var nearestRadii = 1e6;
@@ -553,12 +518,15 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       }
       leaving = leaving && dot(relative, direction) > 0.0;
     }
-    var nearStream = false;
-    if (streamOn && length(pos - streamCenter) < streamBound) {
-      // Same as the disks: long steps up to the stream, short ones inside it.
-      let hit = nearestOnStream(pos);
-      stepLimit = min(stepLimit, max(streamWidth * 0.25, (hit.distance - streamWidth * 2.5) * 0.8));
-      nearStream = hit.distance < streamWidth * 2.5;
+    var inGas = false;
+    if (gasOn) {
+      let g = gasGridCoord(pos);
+      if (all(g > vec3f(0.0)) && all(g < vec3f(1.0)) && textureSampleLevel(gasCoarse, clampSampler, g, 0.0).r > 0.0) {
+        // Gas nearby: steps of most of a cell.
+        inGas = true;
+        let cell = u.gasHalf.xyz * 2.0 / kGasGridCells;
+        stepLimit = min(stepLimit, min(cell.x, min(cell.y, cell.z)) * 0.8);
+      }
     }
     if (captured || disk.alpha < 0.02) {
       break;
@@ -603,11 +571,18 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
         disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b]);
       }
     }
-    if (nearStream) {
-      let density = streamDensity(nearestOnStream((previousPos + pos) * 0.5), streamWidth);
-      let amount = density * length(pos - previousPos) / streamWidth;
-      disk.color += streamColor * amount * 8.0 * disk.alpha;
-      disk.alpha *= 1.0 - clamp(amount * 0.12, 0.0, 0.3);
+    if (inGas) {
+      let middle = (previousPos + pos) * 0.5;
+      var density = textureSampleLevel(gasFine, clampSampler, gasGridCoord(middle), 0.0).r;
+      if (density > 0.002) {
+        // Two octaves of noise, mostly thinning the gas out: wisps and filaments rather than puffs.
+        let wisps = snoise(middle * 1.1 + vec3f(0.0, 0.0, u.time * 0.15)) + 0.5 * snoise(middle * 2.7 - vec3f(u.time * 0.1, 0.0, 0.0));
+        density *= clamp(0.1 + 0.9 * wisps, 0.0, 1.5);
+        let amount = density * length(pos - previousPos);
+        let gasColor = textureSampleLevel(colorMap, clampSampler, vec2f(0.55, 0.5), 0.0).rgb;
+        disk.color += gasColor * amount * kGasEmission * disk.alpha;
+        disk.alpha *= exp(-amount * kGasAbsorption);
+      }
     }
   }
   let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +

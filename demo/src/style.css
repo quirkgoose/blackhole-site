@@ -34,6 +34,13 @@ body {
 #scene.dragging {
   cursor: grabbing;
 }
+/* Three-body: a hole under the mouse can be grabbed and flung. */
+#scene.grabbable {
+  cursor: grab;
+}
+#scene.grabbing {
+  cursor: grabbing;
+}
 
 button {
   font: inherit;

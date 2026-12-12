@@ -5,7 +5,7 @@
 import { sceneShader, compositeShader } from './shaders.js';
 import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
 import { languages, setLanguage, t, translatePage } from './i18n.js';
-import { createThreeBody } from './three-body.js';
+import { createThreeBody, GAS_GRID, COARSE_FACTOR, SCENE_SCALE } from './three-body.js';
 
 // ---------------------------------------------------------------------------------------------------
 // Settings (SettingsStore.swift)
@@ -319,6 +319,50 @@ function threeBodyFovScale() {
   const factor = clamp(1 + zoomOut * 0.62 - zoomIn * 0.46, 0.56, 2.26);
   return (CAMERA_FOV_SCALE * factor) / (1 + (DEFAULT_CAMERA_ZOOM - 1) * 0.62);
 }
+// Grabbing a hole. The shader's camera: at (0, 0, distance) looking down -z, rayDir = forward - right *
+// x * fov + up * y * fov (x and y centred, x times aspect). On screen world +x is on the left, and world
+// +y toward the bottom: the composite pass shows the scene texture flipped vertically.
+function threeBodyScreenPoint(position) {
+  const rect = canvas.getBoundingClientRect();
+  const depth = THREE_BODY_CAMERA_DISTANCE - position[2];
+  const fov = threeBodyFovScale();
+  const aspect = rect.width / Math.max(rect.height, 1);
+  const x = -position[0] / depth / fov;
+  const y = position[1] / depth / fov;
+  return { x: rect.left + (x / aspect + 0.5) * rect.width, y: rect.top + (0.5 + y) * rect.height, depth, fov, rect };
+}
+// The hole under the pointer (within a generous radius around its shadow), or -1.
+function threeBodyHoleAt(clientX, clientY) {
+  let best = -1;
+  let bestDistance = Infinity;
+  threeBody.sceneBodies().forEach((body, i) => {
+    const point = threeBodyScreenPoint(body);
+    const shadow = ((2.6 * body[3]) / point.depth / point.fov) * point.rect.height;
+    const distance = Math.hypot(clientX - point.x, clientY - point.y);
+    if (distance < Math.max(36, shadow * 3) && distance < bestDistance) {
+      best = i;
+      bestDistance = distance;
+    }
+  });
+  return best;
+}
+// The scene point under the pointer at hole `index`'s depth.
+function threeBodyPointerTarget(index, clientX, clientY) {
+  const body = threeBody.sceneBodies()[index];
+  const { depth, fov, rect } = threeBodyScreenPoint(body);
+  const aspect = rect.width / Math.max(rect.height, 1);
+  const x = ((clientX - rect.left) / rect.width - 0.5) * aspect;
+  const y = (clientY - rect.top) / rect.height - 0.5;
+  return [-x * fov * depth, y * fov * depth, body[2]];
+}
+
+function uploadGas(gas) {
+  const [nx, ny, nz] = GAS_GRID;
+  device.queue.writeTexture({ texture: gasFineTexture }, gas.fine, { bytesPerRow: nx, rowsPerImage: ny }, [nx, ny, nz]);
+  const [cx, cy, cz] = GAS_GRID.map((x) => x / COARSE_FACTOR);
+  device.queue.writeTexture({ texture: gasCoarseTexture }, gas.coarse, { bytesPerRow: cx, rowsPerImage: cy }, [cx, cy, cz]);
+  return gas;
+}
 function buildThreeBodyScene(dt) {
   const distance = THREE_BODY_CAMERA_DISTANCE;
   const fovScale = threeBodyFovScale();
@@ -333,7 +377,7 @@ function buildThreeBodyScene(dt) {
     frameOffset: [0, 0],
     fovScale,
     bodies: threeBody.sceneBodies(),
-    gas: threeBody.gasState(),
+    gas: uploadGas(threeBody.gasState()),
   };
 }
 
@@ -562,6 +606,9 @@ let compositeUniformBuffer;
 let clampSampler;
 let envTexture;
 let colorMapTexture;
+// Three-body torn-off gas: density grids (three-body.js gasState), uploaded each three-body frame.
+let gasFineTexture;
+let gasCoarseTexture;
 let sceneTextures = [null, null];
 let sceneTextureSize = [0, 0];
 let maxTextureEdge = 8192;
@@ -631,12 +678,16 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 272, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 240, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 
   envTexture = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: envTexture }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+  const gasTexture = (dims) =>
+    device.createTexture({ size: dims, dimension: '3d', format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  gasFineTexture = gasTexture(GAS_GRID);
+  gasCoarseTexture = gasTexture(GAS_GRID.map((x) => x / COARSE_FACTOR));
   colorMapTexture = device.createTexture({ size: [256, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: colorMapTexture }, buildColorMapData(), { bytesPerRow: 256 * 4 }, [256, 1]);
 
@@ -665,7 +716,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(68);
+const uniformData = new Float32Array(60);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -701,12 +752,10 @@ function writeSceneUniforms(size, scene) {
   u[35] = scene.bodies ? 1 : 0;
   if (scene.bodies) scene.bodies.forEach((body, i) => u.set(body, 36 + i * 4));
   if (scene.gas) {
-    const { diskOuter, diskGain, stream } = scene.gas;
+    const { diskOuter, diskGain, gridHalf, particleCount } = scene.gas;
     u.set([...diskOuter, 0], 48);
     u.set([...diskGain, 0], 52);
-    u.set([...stream.p0, stream.width], 56);
-    u.set([...stream.p1, stream.intensity], 60);
-    u.set([...stream.p2, 0], 64);
+    u.set([...gridHalf, particleCount > 0 ? 1 : 0], 56);
   }
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
@@ -868,6 +917,8 @@ function encodeScenePass(encoder, target, withTimestamps) {
       { binding: 1, resource: envTexture.createView() },
       { binding: 2, resource: colorMapTexture.createView() },
       { binding: 3, resource: clampSampler },
+      { binding: 4, resource: gasFineTexture.createView() },
+      { binding: 5, resource: gasCoarseTexture.createView() },
     ],
   });
   const desc = {
@@ -1404,11 +1455,28 @@ function wirePointer() {
     if (e.button !== 0 || gesture || touches.size > 1) return;
     canvas.setPointerCapture(e.pointerId);
     gesture = { id: e.pointerId, start: [e.clientX, e.clientY], last: [e.clientX, e.clientY], dragged: false };
+    // Three-body: pressing on a hole grabs it; it follows the pointer and keeps its speed when let go.
+    if (settings.threeBody) {
+      const hole = threeBodyHoleAt(e.clientX, e.clientY);
+      if (hole >= 0) {
+        gesture.hole = hole;
+        threeBody.grab(hole, threeBodyPointerTarget(hole, e.clientX, e.clientY));
+        canvas.classList.add('grabbing');
+        return;
+      }
+    }
     if (settings.followPointer && e.pointerType !== 'mouse') setPointerTarget(e.clientX, e.clientY);
   });
 
   canvas.addEventListener('pointermove', (e) => {
+    if (!gesture && settings.threeBody && e.pointerType === 'mouse') {
+      canvas.classList.toggle('grabbable', threeBodyHoleAt(e.clientX, e.clientY) >= 0);
+    }
     if (!gesture || e.pointerId !== gesture.id) return;
+    if (gesture.hole !== undefined) {
+      threeBody.grab(gesture.hole, threeBodyPointerTarget(gesture.hole, e.clientX, e.clientY));
+      return;
+    }
     const dx = e.clientX - gesture.last[0];
     const dy = e.clientY - gesture.last[1];
     gesture.last = [e.clientX, e.clientY];
@@ -1430,7 +1498,11 @@ function wirePointer() {
 
   const endGesture = (e, cancelled) => {
     if (!gesture || e.pointerId !== gesture.id) return;
-    const wasClick = !cancelled && !gesture.dragged && !touchSequenceHadPinch;
+    const wasClick = !cancelled && !gesture.dragged && !touchSequenceHadPinch && gesture.hole === undefined;
+    if (gesture.hole !== undefined) {
+      threeBody.release();
+      canvas.classList.remove('grabbing');
+    }
     if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     canvas.classList.remove('dragging');
     gesture = null;
