@@ -231,18 +231,18 @@ struct DiskState {
 };
 
 // outerLimit: the disk's outer radius (u.diskOuterRadius, or smaller for the three-body holes).
-fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32) -> DiskState {
+fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32, height: f32) -> DiskState {
   var state = stateIn;
   // Black hole: diskInnerFloor = horizon * 1.08.
   let innerRadius = max(u.diskInnerRadius, kEventHorizonRadius * 1.08);
   let outerRadius = max(outerLimit, innerRadius + 0.8);
 
-  var density = max(0.0, 1.0 - length(pos / vec3f(outerRadius, u.diskHeight, outerRadius)));
+  var density = max(0.0, 1.0 - length(pos / vec3f(outerRadius, height, outerRadius)));
   if (density < 0.001) {
     return state;
   }
 
-  density *= pow(max(1.0 - abs(pos.y) / u.diskHeight, 0.0), u.diskDensityV);
+  density *= pow(max(1.0 - abs(pos.y) / height, 0.0), u.diskDensityV);
   density *= smoothstep(innerRadius, innerRadius * 1.1, length(pos));
   if (density < 0.001) {
     return state;
@@ -397,11 +397,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight);
       }
     }
 
@@ -472,8 +472,7 @@ const kThreeBodyTailRadii = 60.0;
 
 // Torn-off gas (three-body.js): a density grid over a box around the holes, and a coarse grid marking
 // where there is any, so rays take long steps through empty space and short ones through gas. The grid
-// is coarse (a cell is about half a scene unit), so noise adds the filaments a real stream would show.
-const kGasGridCells = vec3f(96.0, 64.0, 48.0);
+// is coarse (a cell is about a third of a scene unit); particles are drawn as streaks along their paths.
 const kGasEmission = 1.6;
 const kGasAbsorption = 0.2;
 fn gasGridCoord(pos: vec3f) -> vec3f {
@@ -492,6 +491,12 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var closest = 1000.0;
   var outers = array<f32, 3>(u.diskOuters.x, u.diskOuters.y, u.diskOuters.z);
   var gains = array<f32, 3>(u.diskGains.x, u.diskGains.y, u.diskGains.z);
+  // A disk keeps the single-hole disk's proportions as it shrinks: a small disk at full thickness is a
+  // fat, lumpy ring.
+  var heights: array<f32, 3>;
+  for (var b = 0; b < 3; b++) {
+    heights[b] = u.diskHeight * clamp(outers[b] / max(u.diskOuterRadius, 1.0), 0.4, 1.0);
+  }
   let slabHalfHeight = u.diskHeight * 1.8;
   let gasOn = u.gasHalf.w > 0.5;
   for (var i = 0; i < kMaxTraceSteps; i++) {
@@ -524,7 +529,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       if (all(g > vec3f(0.0)) && all(g < vec3f(1.0)) && textureSampleLevel(gasCoarse, clampSampler, g, 0.0).r > 0.0) {
         // Gas nearby: steps of most of a cell.
         inGas = true;
-        let cell = u.gasHalf.xyz * 2.0 / kGasGridCells;
+        let cell = u.gasHalf.xyz * 2.0 / vec3f(textureDimensions(gasFine));
         stepLimit = min(stepLimit, min(cell.x, min(cell.y, cell.z)) * 0.8);
       }
     }
@@ -566,18 +571,17 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       let localStart = threeBodyLocal(previousPos, bodies[b], b);
       let localEnd = threeBodyLocal(pos, bodies[b], b);
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
-      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, outers[b], u.diskHeight, stepLength / mass);
+      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, outers[b], heights[b], stepLength / mass);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b]);
+        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b], heights[b]);
       }
     }
     if (inGas) {
       let middle = (previousPos + pos) * 0.5;
       var density = textureSampleLevel(gasFine, clampSampler, gasGridCoord(middle), 0.0).r;
       if (density > 0.002) {
-        // Two octaves of noise, mostly thinning the gas out: wisps and filaments rather than puffs.
-        let wisps = snoise(middle * 1.1 + vec3f(0.0, 0.0, u.time * 0.15)) + 0.5 * snoise(middle * 2.7 - vec3f(u.time * 0.1, 0.0, 0.0));
-        density *= clamp(0.1 + 0.9 * wisps, 0.0, 1.5);
+        // A little uneven, never torn into holes (that read as sponge): the structure is the streaks.
+        density *= 0.75 + 0.25 * snoise(middle * 2.0 + vec3f(0.0, 0.0, u.time * 0.15));
         let amount = density * length(pos - previousPos);
         let gasColor = textureSampleLevel(colorMap, clampSampler, vec2f(0.55, 0.5), 0.0).rgb;
         disk.color += gasColor * amount * kGasEmission * disk.alpha;

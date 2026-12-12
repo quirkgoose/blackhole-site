@@ -37,8 +37,8 @@ const REFILL_RATE = 0.05;
 const DISK_FOLLOW_RATE = 5;
 // Torn-off gas: each particle carries this much gas, at most this many at once. A particle fades over
 // GAS_LIFETIME (faster once it leaves the volume the shader sees); gravity on it is softened only a little.
-const GAS_PER_PARTICLE = 0.001;
-export const MAX_GAS_PARTICLES = 3000;
+const GAS_PER_PARTICLE = 0.0005;
+export const MAX_GAS_PARTICLES = 5000;
 const GAS_LIFETIME = 6;
 const GAS_SOFTENING = 0.06;
 // Torn-off gas starts just past the lobe, a little slower than the disk's orbit there and moving
@@ -57,9 +57,13 @@ const GRAB_DAMPING = 55;
 const MAX_FLING_SPEED = 12;
 // The gas density grid handed to the shader: cells across x, y, z, and a coarse grid (one cell per
 // COARSE_FACTOR^3 fine cells) marking where any gas is, so rays can skip empty space.
-export const GAS_GRID = [96, 64, 48];
+export const GAS_GRID = [144, 96, 64];
 export const COARSE_FACTOR = 4;
-const GAS_GRID_GAIN = 500;
+const GAS_GRID_GAIN = 1500;
+// Each particle is drawn as a streak along the path it just travelled: this far back (time units), and at
+// most this long (simulation units). Torn gas is stretched along its orbit into threads and sheets.
+const GAS_TRAIL_TIME = 0.4;
+const MAX_GAS_TRAIL = 1.6;
 
 // Each hole's disk tilt, as in the shader's threeBodyLocal: radians around x, then around z.
 const DISK_TILTS = [[0.30, 0.10], [-0.24, -0.16], [0.12, 0.26]];
@@ -271,9 +275,10 @@ export function createThreeBody() {
   // The gas as density grids for the shader (reused between frames).
   const fine = new Float32Array(GAS_GRID[0] * GAS_GRID[1] * GAS_GRID[2]);
   const fineBytes = new Uint8Array(fine.length);
+  let lastBox = [Infinity, Infinity, Infinity, -1, -1, -1];
   const coarseDims = GAS_GRID.map((x) => x / COARSE_FACTOR);
   const coarseBytes = new Uint8Array(coarseDims[0] * coarseDims[1] * coarseDims[2]);
-  const kernel = [0.25, 0.5, 0.25];
+  const coarseScratch = new Uint8Array(coarseDims[0] * coarseDims[1] * coarseDims[2]);
 
   return {
     // Walls at the frame's edge as seen at the centre's depth (0.2 inside it): the wall force starts
@@ -329,39 +334,78 @@ export function createThreeBody() {
     // arriving, make a disk brighter). Gas: density grids over the box [-half, half] (scene units), each
     // particle spread over the 27 cells around it, and the coarse grid marking cells with gas nearby.
     gasState() {
-      fine.fill(0);
+      // Only the box of cells touched this frame or the last is cleared and converted.
+      const box = [Infinity, Infinity, Infinity, -1, -1, -1];
       coarseBytes.fill(0);
       const [nx, ny, nz] = GAS_GRID;
       const [cx, cy, cz] = coarseDims;
-      for (let n = 0; n < particles.count; n++) {
-        const o = n * 3;
-        const weight = particles.life[n] * particles.life[n];
-        const gx = Math.round(((particles.position[o] / gridHalf[0]) * 0.5 + 0.5) * nx - 0.5);
-        const gy = Math.round(((particles.position[o + 1] / gridHalf[1]) * 0.5 + 0.5) * ny - 0.5);
-        const gz = Math.round(((particles.position[o + 2] / gridHalf[2]) * 0.5 + 0.5) * nz - 0.5);
-        if (gx < 1 || gy < 1 || gz < 1 || gx > nx - 2 || gy > ny - 2 || gz > nz - 2) continue;
-        for (let dz = -1; dz <= 1; dz++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            const row = ((gz + dz) * ny + gy + dy) * nx + gx;
-            const w = weight * kernel[dz + 1] * kernel[dy + 1];
-            fine[row - 1] += w * 0.25;
-            fine[row] += w * 0.5;
-            fine[row + 1] += w * 0.25;
+      const cellSize = Math.min(...gridHalf.map((h, k) => (h * 2) / GAS_GRID[k]));
+      // One point of a streak, shared among the 8 cells around it (the shader reads it back the same way);
+      // the coarse cell and its neighbours are marked, so a ray slows down before it reaches the gas.
+      const splat = (px, py, pz, w) => {
+        const fx = ((px / gridHalf[0]) * 0.5 + 0.5) * nx - 0.5;
+        const fy = ((py / gridHalf[1]) * 0.5 + 0.5) * ny - 0.5;
+        const fz = ((pz / gridHalf[2]) * 0.5 + 0.5) * nz - 0.5;
+        if (fx < 0 || fy < 0 || fz < 0 || fx > nx - 2 || fy > ny - 2 || fz > nz - 2) return;
+        const x0 = Math.floor(fx), y0 = Math.floor(fy), z0 = Math.floor(fz);
+        if (x0 < box[0]) box[0] = x0;
+        if (y0 < box[1]) box[1] = y0;
+        if (z0 < box[2]) box[2] = z0;
+        if (x0 + 1 > box[3]) box[3] = x0 + 1;
+        if (y0 + 1 > box[4]) box[4] = y0 + 1;
+        if (z0 + 1 > box[5]) box[5] = z0 + 1;
+        const tx = fx - x0, ty = fy - y0, tz = fz - z0;
+        for (let dz = 0; dz <= 1; dz++) {
+          const wz = dz ? tz : 1 - tz;
+          for (let dy = 0; dy <= 1; dy++) {
+            const ww = w * wz * (dy ? ty : 1 - ty);
+            const row = ((z0 + dz) * ny + y0 + dy) * nx + x0;
+            fine[row] += ww * (1 - tx);
+            fine[row + 1] += ww * tx;
           }
         }
-        // Mark the coarse cell and its neighbours, so a ray slows down before it reaches the gas.
-        const qx = Math.floor(gx / COARSE_FACTOR), qy = Math.floor(gy / COARSE_FACTOR), qz = Math.floor(gz / COARSE_FACTOR);
-        for (let dz = -1; dz <= 1; dz++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            for (let dx = -1; dx <= 1; dx++) {
-              const x = qx + dx, y = qy + dy, z = qz + dz;
-              if (x >= 0 && y >= 0 && z >= 0 && x < cx && y < cy && z < cz) coarseBytes[(z * cy + y) * cx + x] = 255;
-            }
+        const qx = Math.floor(Math.round(fx) / COARSE_FACTOR), qy = Math.floor(Math.round(fy) / COARSE_FACTOR), qz = Math.floor(Math.round(fz) / COARSE_FACTOR);
+        coarseBytes[(qz * cy + qy) * cx + qx] = 255;
+      };
+      for (let n = 0; n < particles.count; n++) {
+        const o = n * 3;
+        let tx = particles.velocity[o] * GAS_TRAIL_TIME, ty = particles.velocity[o + 1] * GAS_TRAIL_TIME, tz = particles.velocity[o + 2] * GAS_TRAIL_TIME;
+        const length = Math.hypot(tx, ty, tz);
+        if (length > MAX_GAS_TRAIL) {
+          const k = MAX_GAS_TRAIL / length;
+          tx *= k; ty *= k; tz *= k;
+        }
+        const points = Math.min(Math.max(Math.ceil(Math.min(length, MAX_GAS_TRAIL) / cellSize) + 1, 1), 16);
+        const weight = (particles.life[n] * particles.life[n]) / points;
+        for (let k = 0; k < points; k++) {
+          const along = points === 1 ? 0 : k / (points - 1);
+          // Thinner toward the tail, so the streak tapers.
+          splat(particles.position[o] - tx * along, particles.position[o + 1] - ty * along, particles.position[o + 2] - tz * along, weight * (1.5 - along));
+        }
+      }
+      const gain = GAS_GRID_GAIN * GAS_PER_PARTICLE * 255;
+      const x0 = Math.min(box[0], lastBox[0]), y0 = Math.min(box[1], lastBox[1]), z0 = Math.min(box[2], lastBox[2]);
+      const x1 = Math.max(box[3], lastBox[3]), y1 = Math.max(box[4], lastBox[4]), z1 = Math.max(box[5], lastBox[5]);
+      for (let z = z0; z <= z1; z++) {
+        for (let y = y0; y <= y1; y++) {
+          const row = (z * ny + y) * nx;
+          for (let k = row + x0; k <= row + x1; k++) {
+            fineBytes[k] = Math.min(255, fine[k] * gain);
+            fine[k] = 0;
           }
         }
       }
-      const gain = GAS_GRID_GAIN * GAS_PER_PARTICLE;
-      for (let k = 0; k < fine.length; k++) fineBytes[k] = Math.min(255, fine[k] * gain * 255);
+      lastBox = box;
+      // Grow the marked coarse cells by one in every direction (one axis at a time).
+      for (const [step, size] of [[1, cx], [cx, cy], [cx * cy, cz]]) {
+        coarseScratch.set(coarseBytes);
+        for (let k = 0; k < coarseBytes.length; k++) {
+          if (coarseScratch[k] === 0) continue;
+          const at = Math.floor(k / step) % size;
+          if (at > 0) coarseBytes[k - step] = 255;
+          if (at < size - 1) coarseBytes[k + step] = 255;
+        }
+      }
       return {
         diskOuter: [...diskOuter],
         diskGain: [0, 1, 2].map((i) => Math.min(Math.max(Math.sqrt(gas[i]) * (1 + 1.5 * Math.min(inflow[i], 1)), 0.25), 2.2)),
