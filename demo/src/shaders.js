@@ -162,20 +162,41 @@ fn mirrorUnit(x: f32) -> f32 {
 // the hole's lensing moves across it. Rays bent past ~77 degrees keep moving outward linearly instead of
 // running off to infinity, and the photo is mirrored at its edges so strongly bent light still finds sky.
 fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
-  return photoFootprintDisplay(photoScreenUV(dir), vec2f(0.0), vec2f(0.0));
+  let limit = 1.35;
+  let limitTan = tan(limit);
+  return photoFootprintDisplay(photoScreenUV(dir, limit, 1.0 + limitTan * limitTan), vec2f(0.0), vec2f(0.0));
 }
 
-// Where the ray lands on the photo, before mirroring past its edges (see photoFootprintDisplay).
-fn photoScreenUV(dir: vec3f) -> vec2f {
+// Three-body mode's layout of the sky beyond the view (BlackHoleShaders.metal threeBodySkyRadius): inside
+// the view and a margin rays land at tan(theta), as unbent ones must; past that the sides and back of the
+// sky are laid out at a gentle kThreeBodyBackSlope per radian, the slope easing down to it from tan's.
+// Light bent round a hole by 90 degrees or more lands there: the whole back sky sits within a few photo
+// widths, so the band right outside a shadow shows real stars and moves with the hole. (Continuing at
+// tan's steep slope instead put it dozens of photo widths out; read at each pixel's footprint it then
+// averaged to one flat colour that never moved.)
+const kThreeBodyBackSlope = 1.5;
+const kThreeBodyBackEase = 0.3;
+
+fn threeBodySkyLimit() -> f32 {
+  let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+  let cornerTan = u.fovScale * 0.5 * sqrt(aspect * aspect + 1.0);
+  return min(max(1.1, atan(cornerTan) + 0.15), 1.45);
+}
+
+// Where the ray lands on the photo, before mirroring past its edges (see photoFootprintDisplay). Inside
+// angle limit from the view axis at tan(theta); past it the radius grows at farSlope per radian, easing
+// down from tan's slope at the limit (farSlope = that slope: straight on).
+fn photoScreenUV(dir: vec3f, limit: f32, farSlope: f32) -> vec2f {
   let ray = normalize(dir);
   let side = vec2f(-dot(ray, u.right), dot(ray, u.up));
   let sideLength = length(side);
   let theta = atan2(sideLength, dot(ray, u.forward));
-  let thetaLimit = 1.35;
-  let limitTan = tan(thetaLimit);
-  var radius = tan(min(theta, thetaLimit));
-  if (theta > thetaLimit) {
-    radius = limitTan + (theta - thetaLimit) * (1.0 + limitTan * limitTan);
+  let limitTan = tan(limit);
+  var radius = tan(min(theta, limit));
+  if (theta > limit) {
+    let x = theta - limit;
+    let startSlope = 1.0 + limitTan * limitTan;
+    radius = limitTan + farSlope * x + (startSlope - farSlope) * kThreeBodyBackEase * (1.0 - exp(-x / kThreeBodyBackEase));
   }
   let direction = select(vec2f(0.0), side / sideLength, sideLength > 1e-6);
   let aspect = u.resolution.x / max(u.resolution.y, 1.0);
@@ -608,7 +629,7 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   if (u.threeBody > 0.5) {
     let trace = threeBodyColor(u.cameraPos, rayDir);
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
-    let screenUV = photoScreenUV(trace.direction);
+    let screenUV = photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope);
     let dx = dpdx(screenUV);
     let dy = dpdy(screenUV);
     let background = select(photoFootprintDisplay(screenUV, dx, dy), vec3f(0.0), trace.captured);

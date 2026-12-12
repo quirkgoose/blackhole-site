@@ -5,21 +5,22 @@
 // sonification (pressure waves raised 57 octaves), the pitch comes from the gravitational wave itself,
 // moved into hearing range:
 // - pitch: the wave's frequency (twice the closest pair's orbit; about 0.02-0.3 Hz as the simulation runs)
-//   raised 10 octaves, then squeezed toward 90 Hz so it moans between about 40 and 200 Hz. A close pass
-//   whips the pair round faster, so the moan rises as in a chirp, and falls as they part;
+//   raised 12 octaves, then squeezed toward 300 Hz so it sings between about 140 and 800 Hz, where
+//   humpback song moves. A close pass whips the pair round faster, so the call sweeps up as in a chirp,
+//   and down as they part;
 // - loudness: the wave's strain at the listener (both polarisations, the + one weighted so the voice
 //   swells and fades with the wave's own slow beat);
 // - brightness and the sea-floor rumble: the Newtonian pull at the listening point, so a hole sweeping
 //   past the middle of the frame opens the filter and lifts the rumble.
 // Long glides, a slow wobble, a dark echo and a long reverb make it sound underwater.
 
-// Raises the wave's frequency by this much (10 octaves).
-const OCTAVE_SHIFT = 1024;
+// Raises the wave's frequency by this much (12 octaves).
+const OCTAVE_SHIFT = 4096;
 // Pitch = CENTER_HZ * (shifted frequency / CENTER_HZ)^PITCH_SQUEEZE, kept within [MIN_HZ, MAX_HZ].
-const CENTER_HZ = 90;
-const PITCH_SQUEEZE = 0.6;
-const MIN_HZ = 38;
-const MAX_HZ = 320;
+const CENTER_HZ = 300;
+const PITCH_SQUEEZE = 0.7;
+const MIN_HZ = 140;
+const MAX_HZ = 900;
 // Strain to loudness: log1p(strain / STRAIN_KNEE) / log1p(STRAIN_FULL / STRAIN_KNEE), up to 1.
 const STRAIN_KNEE = 0.5;
 const STRAIN_FULL = 6;
@@ -71,20 +72,22 @@ export function createGravitySound() {
     echo.delayTime.value = 1.1;
     const echoTone = ctx.createBiquadFilter();
     echoTone.type = 'lowpass';
-    echoTone.frequency.value = 700;
+    echoTone.frequency.value = 1400;
     const echoFeedback = ctx.createGain();
     echoFeedback.gain.value = 0.38;
     echo.connect(echoTone).connect(echoFeedback).connect(echo);
     echoTone.connect(reverb);
 
-    // The voice: a sine with a slightly detuned triangle (a slow beat), a fifth and a sub-octave.
+    // The voice: a sine with a slightly detuned triangle (a slow beat), an octave, a fifth and a soft
+    // sub-octave.
     const voice = ctx.createGain();
     voice.gain.value = 0;
     const partials = [
       { type: 'sine', ratio: 1, gain: 0.5 },
       { type: 'triangle', ratio: 1.004, gain: 0.22 },
-      { type: 'sine', ratio: 1.5, gain: 0.09 },
-      { type: 'sine', ratio: 0.5, gain: 0.3 },
+      { type: 'sine', ratio: 2, gain: 0.1 },
+      { type: 'sine', ratio: 1.5, gain: 0.07 },
+      { type: 'sine', ratio: 0.5, gain: 0.16 },
     ].map((p) => {
       const osc = ctx.createOscillator();
       osc.type = p.type;
@@ -163,9 +166,9 @@ export function createGravitySound() {
         return;
       }
       const { pitch, voice, brightness } = soundTargets(signal, timeScale);
-      for (const p of nodes.partials) p.osc.frequency.setTargetAtTime(pitch * p.ratio, now, 0.7);
-      nodes.formant.frequency.setTargetAtTime(pitch * (2.6 + 1.6 * brightness), now, 0.9);
-      nodes.body.frequency.setTargetAtTime(pitch * (2 + 5 * brightness), now, 0.6);
+      for (const p of nodes.partials) p.osc.frequency.setTargetAtTime(pitch * p.ratio, now, 0.45);
+      nodes.formant.frequency.setTargetAtTime(pitch * (1.8 + 1.4 * brightness), now, 0.9);
+      nodes.body.frequency.setTargetAtTime(pitch * (1.6 + 3 * brightness), now, 0.6);
       nodes.voice.gain.setTargetAtTime(0.05 + 0.5 * voice, now, 0.35);
       nodes.rumbleTone.frequency.setTargetAtTime(120 + 260 * brightness, now, 0.8);
       nodes.rumble.gain.setTargetAtTime(0.08 + 0.22 * brightness, now, 0.8);
