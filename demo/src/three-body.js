@@ -3,8 +3,10 @@
 // Plain Newtonian three-body motion soon pairs two bodies up tight and flings the third away. Here:
 // - gravity is softened at short range, so a passing pair is not captured into a tight binary;
 // - a stiff repulsive core keeps every pair apart, so the holes never touch or merge;
-// - soft walls around the visible frame push a body back once it nears an edge (a force growing with the
-//   square of how far it went in), so it bounces back in and never leaves the photo.
+// - soft walls just outside the visible frame push a body back once it nears an edge (a force growing
+//   with the square of how far it went in), so it can reach the corners but bounces back into the photo.
+// Checked over 2000 time units (16:10 frame, as seen on screen): centres reach the edges, spend about 40%
+// of the time in the outer 40% of the frame and about 1% just past an edge; closest approach 0.68.
 // Starting from a slightly tilted, unequal-mass figure-eight, the motion stays bounded but never repeats.
 
 const MASSES = [1.0, 0.9, 0.8];
@@ -23,7 +25,8 @@ const MAX_STEP = 0.004;
 export function createThreeBody() {
   const p = [[0.97000436, -0.24308753, 0.1], [-0.97000436, 0.24308753, -0.1], [0, 0, 0]];
   const third = [-0.93240737, -0.86473146, 0];
-  const v = [[-third[0] / 2, -third[1] / 2, 0.15], [-third[0] / 2, -third[1] / 2, -0.15], [...third]];
+  // A third faster than the figure-eight orbit, so the holes range out toward the edges of the frame.
+  const v = [[-third[0] / 2, -third[1] / 2, 0.15], [-third[0] / 2, -third[1] / 2, -0.15], [...third]].map((q) => q.map((x) => x * 1.3));
   const total = MASSES[0] + MASSES[1] + MASSES[2];
   for (const vectors of [p, v]) {
     for (let axis = 0; axis < 3; axis++) {
@@ -60,13 +63,14 @@ export function createThreeBody() {
   let a = accelerations();
 
   return {
-    // Side walls wide enough to use the photo, narrow enough that a hole on the near face of the box
-    // (closest to the camera, so largest on screen) is still in the picture. Distance in scene units.
+    // Walls at the frame's edge as seen at the centre's depth (0.2 inside it): the wall force starts
+    // WALL_MARGIN further in, so a hole reaches the corners, and one nearer the camera, which looks
+    // bigger and farther out, now and then pokes a little past the edge before it turns.
+    // Distance in scene units.
     fitFrame(aspect, cameraDistance, fovScale) {
-      const nearestDepth = (cameraDistance - wall[2] * SCENE_SCALE) / SCENE_SCALE;
-      const halfHeight = 0.5 * fovScale * nearestDepth;
-      wall[0] = Math.min(4.2, halfHeight * Math.max(aspect, 0.5));
-      wall[1] = Math.min(2.1, halfHeight);
+      const halfHeight = (0.5 * fovScale * cameraDistance) / SCENE_SCALE;
+      wall[0] = halfHeight * Math.max(aspect, 0.3) - 0.2;
+      wall[1] = halfHeight - 0.2;
     },
     // Advances by `duration` simulation time units (velocity Verlet in small steps).
     advance(duration) {

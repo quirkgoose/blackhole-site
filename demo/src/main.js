@@ -311,12 +311,18 @@ function buildScene(dt) {
 // Three-body mode: a fixed front view twice as far back, so the walls in three-body.js line up with the
 // edges of the photo; the holes move, the camera does not.
 const threeBody = createThreeBody();
-function threeBodyCameraDistance() {
-  return effectiveCameraDistance() + CAMERA_DISTANCE;
+const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
+// Zoom changes the field of view only, relative to the default zoom (field of view 1 there).
+function threeBodyFovScale() {
+  const zoomOut = Math.max(settings.cameraZoom - 1, 0);
+  const zoomIn = Math.max(1 - settings.cameraZoom, 0);
+  const factor = clamp(1 + zoomOut * 0.62 - zoomIn * 0.46, 0.56, 2.26);
+  return (CAMERA_FOV_SCALE * factor) / (1 + (DEFAULT_CAMERA_ZOOM - 1) * 0.62);
 }
 function buildThreeBodyScene(dt) {
-  const distance = threeBodyCameraDistance();
-  threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, effectiveFovScale());
+  const distance = THREE_BODY_CAMERA_DISTANCE;
+  const fovScale = threeBodyFovScale();
+  threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
   threeBody.advance(Math.max(dt, 0) * 0.3);
   return {
@@ -325,6 +331,7 @@ function buildThreeBodyScene(dt) {
     right: [1, 0, 0],
     up: [0, 1, 0],
     frameOffset: [0, 0],
+    fovScale,
     bodies: threeBody.sceneBodies(),
   };
 }
@@ -666,7 +673,7 @@ function writeSceneUniforms(size, scene) {
   u[0] = size[0];
   u[1] = size[1];
   u[2] = state.sceneTime;
-  u[3] = effectiveFovScale();
+  u[3] = scene.fovScale ?? effectiveFovScale();
   u.set(scene.cameraPosition, 4);
   u[7] = Math.max(1, Math.min(p.traceSteps, 420));
   u.set(scene.forward, 8);

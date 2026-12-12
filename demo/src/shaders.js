@@ -220,11 +220,12 @@ struct DiskState {
   alpha: f32,
 };
 
-fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState) -> DiskState {
+// outerLimit: the disk's outer radius (u.diskOuterRadius, or smaller for the three-body holes).
+fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32) -> DiskState {
   var state = stateIn;
   // Black hole: diskInnerFloor = horizon * 1.08.
   let innerRadius = max(u.diskInnerRadius, kEventHorizonRadius * 1.08);
-  let outerRadius = max(u.diskOuterRadius, innerRadius + 0.8);
+  let outerRadius = max(outerLimit, innerRadius + 0.8);
 
   var density = max(0.0, 1.0 - length(pos / vec3f(outerRadius, u.diskHeight, outerRadius)));
   if (density < 0.001) {
@@ -386,11 +387,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius);
       }
     }
 
@@ -438,18 +439,41 @@ fn accelAroundMass(pos: vec3f, ray: vec3f, center: vec4f) -> vec3f {
   return -1.5 * max(center.w, 0.05) * dot(h, h) * relative * (invR / max(r2 * r2, 1e-5));
 }
 
-// traceThreeBodyColor in the native shader: lensing only, no disks. The step length follows the distance
-// to the nearest hole, so rays cross empty space in a few long steps and slow down where they bend.
+// Each three-body hole's own frame: centred on it, in units of its Schwarzschild radius, and tilted a
+// little (a different way for each hole) so the three disks do not all lie in one plane.
+const kThreeBodyDiskOuter = 6.5;
+fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
+  var tilts = array<vec2f, 3>(vec2f(0.30, 0.10), vec2f(-0.24, -0.16), vec2f(0.12, 0.26));
+  let tilt = tilts[index];
+  let v = (world - body.xyz) / max(body.w, 0.05);
+  // Around x (toward or away from the camera), then around z (sideways).
+  let cx = cos(tilt.x);
+  let sx = sin(tilt.x);
+  let a = vec3f(v.x, v.y * cx - v.z * sx, v.y * sx + v.z * cx);
+  let cz = cos(tilt.y);
+  let sz = sin(tilt.y);
+  return vec3f(a.x * cz - a.y * sz, a.x * sz + a.y * cz, a.z);
+}
+
+// traceThreeBodyColor in the native shader. Each step bends the ray toward every hole; the step length
+// follows the distance to the nearest hole, so rays cross empty space in a few long steps and slow down
+// where they bend or pass through a disk. Each hole carries its own accretion disk (webAdiskColor in the
+// hole's frame), and every disk is lensed by all three holes.
 fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var bodies = array<vec4f, 3>(u.bodyA, u.bodyB, u.bodyC);
   var pos = startPos;
   var direction = normalize(startDir);
   var captured = false;
+  var disk: DiskState;
+  disk.color = vec3f(0.0);
+  disk.alpha = 1.0;
   // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
   var closest = 1000.0;
+  let diskReach = kThreeBodyDiskOuter * 1.25;
   for (var i = 0; i < kMaxTraceSteps; i++) {
     var nearest = 1000.0;
     var leaving = true;
+    var stepLimit = 4.0;
     for (var b = 0; b < 3; b++) {
       let relative = pos - bodies[b].xyz;
       let distance = length(relative);
@@ -459,27 +483,48 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       if (distance < mass) {
         captured = true;
       }
+      // Inside a disk's reach, take short steps (in that hole's units) so the disk is sampled finely.
+      if (distance < diskReach * mass) {
+        stepLimit = min(stepLimit, 0.3 * mass);
+      }
       leaving = leaving && dot(relative, direction) > 0.0;
     }
-    if (captured || (leaving && nearest > 60.0)) {
+    if (captured || disk.alpha < 0.02 || (leaving && nearest > 60.0)) {
       break;
     }
-    var ray = direction * clamp(nearest * 0.09, 0.02, 4.0);
+    let stepLength = clamp(nearest * 0.09, 0.02, stepLimit);
+    var ray = direction * stepLength;
     var bend = vec3f(0.0);
     for (var b = 0; b < 3; b++) {
       bend += accelAroundMass(pos, ray, bodies[b]);
     }
     ray += bend;
+    let previousPos = pos;
     pos += ray;
     direction = normalize(ray);
+
+    for (var b = 0; b < 3; b++) {
+      let mass = max(bodies[b].w, 0.05);
+      if (length(pos - bodies[b].xyz) > diskReach * mass && length(previousPos - bodies[b].xyz) > diskReach * mass) {
+        continue;
+      }
+      let localStart = threeBodyLocal(previousPos, bodies[b], b);
+      let localEnd = threeBodyLocal(pos, bodies[b], b);
+      let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
+      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, kThreeBodyDiskOuter, u.diskHeight, stepLength / mass);
+      if (seg.inside) {
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter);
+      }
+    }
   }
   let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +
     exp(-pow((closest - 2.3) / 0.28, 2.0)) * 0.05;
-  var glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
+  let glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
+  let emissive = webToneMap(disk.color);
   if (captured) {
-    return glow * smoothstep(1.08, 1.48, closest);
+    return clamp(emissive + glow * smoothstep(1.08, 1.48, closest), vec3f(0.0), vec3f(1.0));
   }
-  return clamp(photoBackgroundDisplay(direction) + glow, vec3f(0.0), vec3f(1.0));
+  return clamp(photoBackgroundDisplay(direction) + emissive + glow, vec3f(0.0), vec3f(1.0));
 }
 
 @fragment
