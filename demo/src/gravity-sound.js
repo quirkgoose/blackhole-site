@@ -12,6 +12,9 @@
 //   swells and fades with the wave's own slow beat);
 // - brightness and the sea-floor rumble: the Newtonian pull at the listening point, so a hole sweeping
 //   past the middle of the frame opens the filter and lifts the rumble.
+// - a merger: the last moments of a binary sweep up in pitch (the chirp), then the new hole rings down
+//   like a struck bell at a pitch set by its mass (a hole's ringdown frequency goes as 1 / mass, so a
+//   heavy remnant rings low), as loud as the mass the waves carried off.
 // Long glides, a slow wobble, a dark echo and a long reverb make it sound underwater.
 
 // Raises the wave's frequency by this much (12 octaves).
@@ -27,6 +30,22 @@ const STRAIN_FULL = 6;
 // Pull to brightness: (pull - PULL_LOW) / (PULL_HIGH - PULL_LOW), within [0, 1].
 const PULL_LOW = 0.25;
 const PULL_HIGH = 1.6;
+
+// Merger call: the chirp climbs CHIRP_RISE times above the current pitch over CHIRP_SECONDS, then settles
+// on the ring-down pitch RING_HZ * (RING_MASS / remnant mass)^PITCH_SQUEEZE (within MIN_HZ..MAX_HZ) and
+// fades over RING_SECONDS. Loudness RING_PER_RADIATED per unit of mass radiated, up to 1.
+const CHIRP_RISE = 1.8;
+const CHIRP_SECONDS = 0.45;
+const RING_HZ = 420;
+const RING_MASS = 1.5;
+const RING_SECONDS = 1.6;
+const RING_PER_RADIATED = 9;
+
+// The merger call's pitches for a remnant of `mass` (see CHIRP_RISE).
+export function mergerCall(mass, pitch) {
+  const ring = Math.min(MAX_HZ, Math.max(MIN_HZ, RING_HZ * (RING_MASS / Math.max(mass, 0.1)) ** PITCH_SQUEEZE));
+  return { from: pitch, peak: Math.max(pitch, ring) * CHIRP_RISE, ring };
+}
 
 export const soundMapping = { OCTAVE_SHIFT, CENTER_HZ, PITCH_SQUEEZE, MIN_HZ, MAX_HZ, STRAIN_KNEE, STRAIN_FULL, PULL_LOW, PULL_HIGH };
 
@@ -44,6 +63,34 @@ export function createGravitySound() {
   let ctx = null;
   let nodes = null;
   let wanted = false;
+  // The last merger heard (its count) and the pitch the voice is gliding to.
+  let heardMergers = null;
+  let pitchNow = CENTER_HZ;
+
+  // One merger call (see CHIRP_RISE): a sine and its octave through the echo and reverb.
+  function mergerCry(mass, radiated) {
+    const now = ctx.currentTime;
+    const call = mergerCall(mass, pitchNow);
+    const level = Math.min(1, RING_PER_RADIATED * radiated) * 0.5;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(level, now + CHIRP_SECONDS * 0.8);
+    gain.gain.setTargetAtTime(0.0001, now + CHIRP_SECONDS, RING_SECONDS / 3);
+    gain.connect(nodes.bus);
+    gain.connect(nodes.echo);
+    for (const [ratio, amount] of [[1, 1], [2, 0.25]]) {
+      const osc = ctx.createOscillator();
+      osc.frequency.setValueAtTime(call.from * ratio, now);
+      osc.frequency.exponentialRampToValueAtTime(call.peak * ratio, now + CHIRP_SECONDS);
+      osc.frequency.exponentialRampToValueAtTime(call.ring * ratio, now + CHIRP_SECONDS + 0.35);
+      osc.frequency.exponentialRampToValueAtTime(call.ring * ratio * 0.94, now + CHIRP_SECONDS + RING_SECONDS * 2);
+      const partial = ctx.createGain();
+      partial.gain.value = amount;
+      osc.connect(partial).connect(gain);
+      osc.start(now);
+      osc.stop(now + CHIRP_SECONDS + RING_SECONDS * 3);
+    }
+  }
 
   function build() {
     ctx = new AudioContext({ latencyHint: 'playback' });
@@ -133,7 +180,7 @@ export function createGravitySound() {
     noise.connect(rumbleTone).connect(rumble).connect(bus);
     noise.start(now);
 
-    nodes = { master, voice, partials, formant, body, rumbleTone, rumble };
+    nodes = { master, voice, partials, formant, body, rumbleTone, rumble, bus, echo };
   }
 
   return {
@@ -166,6 +213,12 @@ export function createGravitySound() {
         return;
       }
       const { pitch, voice, brightness } = soundTargets(signal, timeScale);
+      pitchNow = pitch;
+      const merger = signal.merger;
+      const count = merger ? merger.count : 0;
+      // Only a merger that just happened (not one from before the sound was turned on).
+      if (heardMergers !== null && count !== heardMergers && merger && merger.age < 0.3) mergerCry(merger.mass, merger.radiated);
+      heardMergers = count;
       for (const p of nodes.partials) p.osc.frequency.setTargetAtTime(pitch * p.ratio, now, 0.45);
       nodes.formant.frequency.setTargetAtTime(pitch * (1.8 + 1.4 * brightness), now, 0.9);
       nodes.body.frequency.setTargetAtTime(pitch * (1.6 + 3 * brightness), now, 0.6);

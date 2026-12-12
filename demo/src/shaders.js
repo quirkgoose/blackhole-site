@@ -51,6 +51,13 @@ struct Uniforms {
   diskFrameA: vec4f,
   diskFrameB: vec4f,
   diskFrameC: vec4f,
+  // A merger's shock ring running out through the remnant's disk (three-body.js disks()): brightness, and
+  // radius in the hole's radii, per disk.
+  diskFlares: vec4f,
+  diskFlareRadii: vec4f,
+  // A merger's gravitational wave crossing the photo (main.js): centre (photo screen position, as
+  // photoScreenUV has it), the wavefront's radius in screen heights, and strength (0: none).
+  mergerWave: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -170,6 +177,27 @@ fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
   let limit = 1.35;
   let limitTan = tan(limit);
   return photoFootprintDisplay(photoScreenUV(dir, limit, 1.0 + limitTan * limitTan), vec2f(0.0), vec2f(0.0));
+}
+
+// A merger's gravitational wave as it crosses the photo: a short wave packet running out from the merger,
+// stretching the picture one way and squeezing it the other (the + polarisation: x out, y in, then the
+// reverse), weaker farther out. Real strain is far too small to see; this is its shape, made visible.
+fn mergerRipple(screenUV: vec2f) -> vec2f {
+  let wave = u.mergerWave;
+  if (wave.w <= 0.0) {
+    return screenUV;
+  }
+  let aspect = u.resolution.x / max(u.resolution.y, 1.0);
+  var offset = screenUV - wave.xy;
+  offset.x *= aspect;
+  let distance = length(offset);
+  let wavelength = 0.05;
+  let x = (distance - wave.z) / wavelength;
+  let packet = exp(-x * x / 5.0) * sin(6.2831853 * x);
+  let direction = select(vec2f(0.0), offset / distance, distance > 1e-4);
+  var shift = vec2f(direction.x, -direction.y) * packet * wave.w / sqrt(max(distance, 0.08));
+  shift.x /= aspect;
+  return screenUV + shift;
 }
 
 // Three-body mode's layout of the sky beyond the view (BlackHoleShaders.metal threeBodySkyRadius): inside
@@ -538,6 +566,8 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
   // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
   var closest = 1000.0;
   var tides = array<f32, 3>(u.diskTides.x, u.diskTides.y, u.diskTides.z);
+  var flares = array<f32, 3>(u.diskFlares.x, u.diskFlares.y, u.diskFlares.z);
+  var flareRadii = array<f32, 3>(u.diskFlareRadii.x, u.diskFlareRadii.y, u.diskFlareRadii.z);
   var tideAngles = array<f32, 3>(u.diskTideAngles.x, u.diskTideAngles.y, u.diskTideAngles.z);
   // The smaller three-body disks keep the single disk's proportions (a small disk at full thickness is a
   // fat, lumpy ring).
@@ -607,7 +637,10 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
       let seg = closestDiskSegmentSampleLocal(localStart, localEnd, kThreeBodyDiskOuter, diskHalfHeight, stepLength / mass);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, 1.0, diskHalfHeight, tides[b], tideAngles[b]);
+        // A merger's shock ring: the gas brightens where the ring passes, and a little everywhere.
+        let ring = (length(seg.pos.xz) - flareRadii[b]) / 0.9;
+        let gain = 1.0 + flares[b] * (0.35 + 2.5 * exp(-ring * ring));
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b]);
       }
     }
   }
@@ -631,7 +664,7 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   if (u.threeBody > 0.5) {
     let trace = threeBodyColor(u.cameraPos, rayDir);
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
-    let screenUV = photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope);
+    let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope));
     let dx = dpdx(screenUV);
     let dy = dpdy(screenUV);
     let background = select(photoFootprintDisplay(screenUV, dx, dy), vec3f(0.0), trace.captured);

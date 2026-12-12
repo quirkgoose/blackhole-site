@@ -426,7 +426,29 @@ function buildThreeBodyScene(dt) {
     fovScale,
     bodies: threeBody.sceneBodies(),
     disks: threeBody.disks(),
+    mergerWave: mergerWave(threeBody.latestMerger(), distance, fovScale),
   };
+}
+
+// The latest merger's gravitational wave for the shader (shaders.js mergerRipple): where it started on the
+// photo, how far it has run (MERGER_WAVE_SPEED screen heights a second) and how strong it still is
+// (MERGER_WAVE_GAIN per unit of mass radiated, fading over MERGER_WAVE_FADE seconds). The camera looks
+// down -z from (0, 0, distance), as in buildThreeBodyScene.
+const MERGER_WAVE_SPEED = 0.55;
+const MERGER_WAVE_GAIN = 0.06;
+const MERGER_WAVE_FADE = 2.2;
+function mergerWave(merger, distance, fovScale) {
+  if (!merger) return [0, 0, 0, 0];
+  const seconds = merger.age / THREE_BODY_TIME_SCALE;
+  if (seconds > 6 * MERGER_WAVE_FADE) return [0, 0, 0, 0];
+  const aspect = drawableWidth / Math.max(drawableHeight, 1);
+  const [x, y, z] = merger.position;
+  const depth = Math.max(distance - z, 0.1);
+  // photoScreenUV: screen = (-ray.right, ray.up) / depth / fovScale, x over aspect, plus 0.5. The camera's
+  // right is +x.
+  const center = [0.5 - x / depth / fovScale / aspect, 0.5 + y / depth / fovScale];
+  const strength = Math.min(0.03, MERGER_WAVE_GAIN * merger.radiated) * Math.exp(-seconds / MERGER_WAVE_FADE);
+  return [center[0], center[1], MERGER_WAVE_SPEED * seconds, strength];
 }
 
 // Follow mode (MouseFollower in DesktopWallpaperMode.swift): the hole eases toward the pointer; higher on
@@ -724,7 +746,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 272, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
@@ -768,7 +790,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(68);
+const uniformData = new Float32Array(80);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -807,7 +829,10 @@ function writeSceneUniforms(size, scene) {
     u.set([...scene.disks.diskTide, 0], 48);
     u.set([...scene.disks.diskTideAngle, 0], 52);
     scene.disks.diskOrientations.forEach((q, i) => u.set(q, 56 + i * 4));
+    u.set([...scene.disks.diskFlare, 0], 68);
+    u.set([...scene.disks.diskFlareRadius, 0], 72);
   }
+  u.set(scene.mergerWave || [0, 0, 0, 0], 76);
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
 
