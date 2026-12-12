@@ -455,10 +455,11 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
   return vec3f(a.x * cz - a.y * sz, a.x * sz + a.y * cz, a.z);
 }
 
-// traceThreeBodyColor in the native shader. Each step bends the ray toward every hole; the step length
-// follows the distance to the nearest hole, so rays cross empty space in a few long steps and slow down
-// where they bend or pass through a disk. Each hole carries its own accretion disk (webAdiskColor in the
-// hole's frame), and every disk is lensed by all three holes.
+// traceThreeBodyColor in the native shader (see there for how the cost is kept down and how it was
+// checked): steps grow with the distance to the nearest hole in its own radii, near a hole only the
+// distance to its disk slab limits the step, and past 60 radii from every hole (and leaving them) the
+// rest of the bending is added in closed form. Each hole carries its own accretion disk.
+const kThreeBodyTailRadii = 60.0;
 fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var bodies = array<vec4f, 3>(u.bodyA, u.bodyB, u.bodyC);
   var pos = startPos;
@@ -470,33 +471,55 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
   var closest = 1000.0;
   let diskReach = kThreeBodyDiskOuter * 1.25;
+  let slabHalfHeight = u.diskHeight * 1.8;
   for (var i = 0; i < kMaxTraceSteps; i++) {
-    var nearest = 1000.0;
+    var nearest = 1e6;
+    var nearestRadii = 1e6;
     var leaving = true;
-    var stepLimit = 4.0;
+    var stepLimit = 6.0;
+    var sampleDisk = array<bool, 3>(false, false, false);
     for (var b = 0; b < 3; b++) {
       let relative = pos - bodies[b].xyz;
       let distance = length(relative);
       let mass = max(bodies[b].w, 0.05);
       nearest = min(nearest, distance);
+      nearestRadii = min(nearestRadii, distance / mass);
       closest = min(closest, distance / mass);
       if (distance < mass) {
         captured = true;
       }
-      // Inside a disk's reach, take short steps (in that hole's units) so the disk is sampled finely.
       if (distance < diskReach * mass) {
-        stepLimit = min(stepLimit, 0.3 * mass);
+        let localPos = threeBodyLocal(pos, bodies[b], b);
+        let toDisk = max(abs(localPos.y) - slabHalfHeight, length(localPos.xz) - kThreeBodyDiskOuter * 1.1);
+        stepLimit = min(stepLimit, max(0.3, toDisk * 0.8) * mass);
+        sampleDisk[b] = toDisk < 0.5;
       }
       leaving = leaving && dot(relative, direction) > 0.0;
     }
-    if (captured || disk.alpha < 0.02 || (leaving && nearest > 60.0)) {
+    if (captured || disk.alpha < 0.02) {
       break;
     }
-    let stepLength = clamp(nearest * 0.09, 0.02, stepLimit);
+    if (leaving && nearestRadii > kThreeBodyTailRadii) {
+      // Bending still to come along a straight line: (m / p) * (1 - 1.5 c + 0.5 c^3).
+      var tail = vec3f(0.0);
+      for (var b = 0; b < 3; b++) {
+        let relative = pos - bodies[b].xyz;
+        let along = dot(relative, direction);
+        let offset = relative - along * direction;
+        let impact = max(length(offset), 1e-4);
+        let c = along / max(length(relative), 1e-4);
+        tail -= offset / impact * ((max(bodies[b].w, 0.05) / impact) * (1.0 - 1.5 * c + 0.5 * c * c * c));
+      }
+      direction = normalize(direction + tail);
+      break;
+    }
+    let stepLength = clamp(nearest * clamp(0.015 * nearestRadii, 0.09, 0.3), 0.02, stepLimit);
     var ray = direction * stepLength;
+    // The pull is taken at the middle of the step: accurate enough for the long steps far out.
+    let midpoint = pos + ray * 0.5;
     var bend = vec3f(0.0);
     for (var b = 0; b < 3; b++) {
-      bend += accelAroundMass(pos, ray, bodies[b]);
+      bend += accelAroundMass(midpoint, ray, bodies[b]);
     }
     ray += bend;
     let previousPos = pos;
@@ -504,10 +527,10 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
     direction = normalize(ray);
 
     for (var b = 0; b < 3; b++) {
-      let mass = max(bodies[b].w, 0.05);
-      if (length(pos - bodies[b].xyz) > diskReach * mass && length(previousPos - bodies[b].xyz) > diskReach * mass) {
+      if (!sampleDisk[b]) {
         continue;
       }
+      let mass = max(bodies[b].w, 0.05);
       let localStart = threeBodyLocal(previousPos, bodies[b], b);
       let localEnd = threeBodyLocal(pos, bodies[b], b);
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
