@@ -48,6 +48,10 @@ struct Uniforms {
   diskOuters: vec4f,
   diskGains: vec4f,
   gasHalf: vec4f,
+  // Tidal spiral arms on each three-body disk: strength (0 to about 0.85) and the direction of the hole
+  // raising them, as an angle in the disk's own plane (atan2(z, x) in threeBodyLocal's frame).
+  diskTides: vec4f,
+  diskTideAngles: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -231,7 +235,11 @@ struct DiskState {
 };
 
 // outerLimit: the disk's outer radius (u.diskOuterRadius, or smaller for the three-body holes).
-fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32, height: f32) -> DiskState {
+// How tightly the tidal arms wind (radians of turn per e-fold of radius, per arm).
+const kTidePitch = 2.5;
+
+// tide, tideAngle: tidal spiral arms raised by another hole (three-body mode; 0 for none).
+fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32, height: f32, tide: f32, tideAngle: f32) -> DiskState {
   var state = stateIn;
   // Black hole: diskInnerFloor = horizon * 1.08.
   let innerRadius = max(u.diskInnerRadius, kEventHorizonRadius * 1.08);
@@ -253,6 +261,13 @@ fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32
   sphericalCoord.z *= 4.0;
   density *= 1.0 / pow(max(sphericalCoord.x, 1.0), u.diskDensityH);
   density *= 16000.0;
+  if (tide > 0.001) {
+    // Another hole's tide raises two trailing spiral arms, strongest in the outer disk: the arms point at
+    // the hole (and away from it) at the disk's edge and wind backward, against the disk's turn, inward.
+    let r = length(pos.xz);
+    let arms = cos(2.0 * (atan2(pos.z, pos.x) - tideAngle + kTidePitch * log(r / outerRadius)));
+    density *= max(0.0, 1.0 + tide * smoothstep(innerRadius * 1.2, outerRadius, r) * arms);
+  }
 
   var noiseValue = 1.0;
   var sampleCoord = sphericalCoord;
@@ -397,11 +412,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0);
       }
     }
 
@@ -491,6 +506,8 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   var closest = 1000.0;
   var outers = array<f32, 3>(u.diskOuters.x, u.diskOuters.y, u.diskOuters.z);
   var gains = array<f32, 3>(u.diskGains.x, u.diskGains.y, u.diskGains.z);
+  var tides = array<f32, 3>(u.diskTides.x, u.diskTides.y, u.diskTides.z);
+  var tideAngles = array<f32, 3>(u.diskTideAngles.x, u.diskTideAngles.y, u.diskTideAngles.z);
   // A disk keeps the single-hole disk's proportions as it shrinks: a small disk at full thickness is a
   // fat, lumpy ring.
   var heights: array<f32, 3>;
@@ -573,12 +590,14 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
       let seg = closestDiskSegmentSampleLocal(localStart, localEnd, outers[b], heights[b], stepLength / mass);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b], heights[b]);
+        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b], heights[b], tides[b], tideAngles[b]);
       }
     }
     if (inGas) {
       let middle = (previousPos + pos) * 0.5;
-      var density = textureSampleLevel(gasFine, clampSampler, gasGridCoord(middle), 0.0).r;
+      // The grid stores sqrt(density / 8) (three-body.js GAS_GRID_RANGE).
+      let stored = textureSampleLevel(gasFine, clampSampler, gasGridCoord(middle), 0.0).r;
+      var density = stored * stored * 8.0;
       if (density > 0.002) {
         // A little uneven, never torn into holes (that read as sponge): the structure is the streaks.
         density *= 0.75 + 0.25 * snoise(middle * 2.0 + vec3f(0.0, 0.0, u.time * 0.15));

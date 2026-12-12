@@ -678,7 +678,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 240, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 272, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 
@@ -716,7 +716,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(60);
+const uniformData = new Float32Array(68);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -752,10 +752,12 @@ function writeSceneUniforms(size, scene) {
   u[35] = scene.bodies ? 1 : 0;
   if (scene.bodies) scene.bodies.forEach((body, i) => u.set(body, 36 + i * 4));
   if (scene.gas) {
-    const { diskOuter, diskGain, gridHalf, particleCount } = scene.gas;
+    const { diskOuter, diskGain, gridHalf, particleCount, diskTide, diskTideAngle } = scene.gas;
     u.set([...diskOuter, 0], 48);
     u.set([...diskGain, 0], 52);
     u.set([...gridHalf, particleCount > 0 ? 1 : 0], 56);
+    u.set([...diskTide, 0], 60);
+    u.set([...diskTideAngle, 0], 64);
   }
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
