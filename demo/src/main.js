@@ -7,6 +7,7 @@ import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
 import { languages, setLanguage, t, translatePage } from './i18n.js';
 import { createThreeBody, SCENE_SCALE } from './three-body.js';
 import { createGravitySound } from './gravity-sound.js';
+import { createGas, MAX_GAS_PARTICLES } from './gas.js';
 
 // ---------------------------------------------------------------------------------------------------
 // Settings (SettingsStore.swift)
@@ -56,6 +57,8 @@ function loadSettings() {
     threeBody: false,
     // The holes' gravity as a deep-sea drone (gravity-sound.js); starts on the first click or key.
     sound: false,
+    // Gas torn off the disks in three-body mode (gas.js).
+    gas: true,
     hoverAngleLocked: true,
     hoverSpeed: 0.6,
     backgroundBrightness: 1.0,
@@ -315,6 +318,7 @@ function buildScene(dt) {
 // Three-body mode: a fixed front view twice as far back, so the walls in three-body.js line up with the
 // edges of the photo; the holes move, the camera does not.
 const threeBody = createThreeBody();
+const gas = createGas();
 const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
 // Zoom changes the field of view only, relative to the default zoom (field of view 1 there).
@@ -416,6 +420,7 @@ function buildThreeBodyScene(dt) {
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
   threeBody.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE);
+  if (settings.gas) gas.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE, threeBody.gasSources());
   gravitySound.update(threeBody.gravitySignal(), THREE_BODY_TIME_SCALE);
   return {
     cameraPosition: [0, 0, distance],
@@ -671,6 +676,10 @@ let context;
 let canvasFormat;
 let scenePipeline;
 let compositePipeline;
+let gasPipeline;
+let gasUniformBuffer;
+let gasParticleBuffer;
+let gasBindGroup;
 let sceneUniformBuffer;
 let compositeUniformBuffer;
 let clampSampler;
@@ -746,6 +755,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
+  createGasPipeline();
   sceneUniformBuffer = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
@@ -1032,6 +1042,99 @@ function encodeComposite(encoder, previous, current, blend, useInterpolation) {
   pass.end();
 }
 
+// Torn gas (gas.js): each particle a soft dot a pixel or so across, added on top of the finished frame.
+// Same camera as the three-body scene (see threeBodyScreenPoint): a particle behind a hole's shadow is
+// hidden; gas is not lensed.
+const GAS_DOT_PIXELS = 1.6;
+function createGasPipeline() {
+  const module = device.createShaderModule({
+    code: `
+      struct GasUniforms { holes: array<vec4f, 3>, view: vec4f, dot: vec4f };
+      @group(0) @binding(0) var<uniform> g: GasUniforms;
+      @group(0) @binding(1) var<storage, read> particles: array<vec4f>;
+      struct V { @builtin(position) position: vec4f, @location(0) corner: vec2f, @location(1) brightness: f32 };
+      fn project(p: vec3f) -> vec3f {
+        let depth = g.view.z - p.z;
+        return vec3f(-2.0 * p.x / (depth * g.view.y * g.view.x), -2.0 * p.y / (depth * g.view.y), depth);
+      }
+      @vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
+        var corners = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1));
+        let particle = particles[ii];
+        var out: V;
+        out.corner = corners[vi];
+        out.brightness = particle.w;
+        let screen = project(particle.xyz);
+        if (screen.z < 0.5) {
+          out.position = vec4f(2.0, 2.0, 0.0, 1.0);
+          return out;
+        }
+        for (var h = 0; h < 3; h++) {
+          let hole = g.holes[h];
+          if (hole.w <= 0.0) { continue; }
+          let holeScreen = project(hole.xyz);
+          if (holeScreen.z >= screen.z) { continue; }
+          let offset = (screen.xy - holeScreen.xy) * vec2f(g.view.x, 1.0) * 0.5;
+          if (length(offset) < 2.6 * hole.w / (holeScreen.z * g.view.y)) { out.brightness = 0.0; }
+        }
+        out.position = vec4f(screen.xy + out.corner * g.dot.xy, 0.0, 1.0);
+        return out;
+      }
+      @fragment fn fs(in: V) -> @location(0) vec4f {
+        let glow = exp(-dot(in.corner, in.corner) * 2.5) * in.brightness;
+        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * 0.6, 0.0);
+      }
+    `,
+  });
+  gasPipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs' },
+    fragment: {
+      module,
+      entryPoint: 'fs',
+      targets: [{
+        format: canvasFormat,
+        blend: { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } },
+      }],
+    },
+    primitive: { topology: 'triangle-list' },
+  });
+  gasUniformBuffer = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  gasParticleBuffer = device.createBuffer({ size: MAX_GAS_PARTICLES * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  gasBindGroup = device.createBindGroup({
+    layout: gasPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: gasUniformBuffer } },
+      { binding: 1, resource: { buffer: gasParticleBuffer } },
+    ],
+  });
+}
+
+function encodeGas(encoder) {
+  if (!settings.threeBody || !settings.gas) return;
+  const sources = threeBody.gasSources();
+  const list = gas.drawList(sources);
+  if (list.count === 0) return;
+  device.queue.writeBuffer(gasParticleBuffer, 0, list.data, 0, list.count * 4);
+  const uniforms = new Float32Array(20);
+  threeBody.sceneBodies().forEach((body, i) => uniforms.set(body, i * 4));
+  uniforms.set([drawableWidth / Math.max(drawableHeight, 1), threeBodyFovScale(), THREE_BODY_CAMERA_DISTANCE, 0], 12);
+  uniforms.set([(2 * GAS_DOT_PIXELS) / Math.max(drawableWidth, 1), (2 * GAS_DOT_PIXELS) / Math.max(drawableHeight, 1), 0, 0], 16);
+  device.queue.writeBuffer(gasUniformBuffer, 0, uniforms);
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'load', storeOp: 'store' }],
+  });
+  pass.setPipeline(gasPipeline);
+  pass.setBindGroup(0, gasBindGroup);
+  pass.draw(6, list.count);
+  pass.end();
+}
+
+function setGas(enabled) {
+  settings.gas = enabled;
+  saveSettings();
+  renderDock();
+}
+
 function noteSceneGpuMs(ms) {
   if (bench.collecting) bench.gpuSamples.push(ms);
   stats.sceneGpuMs = stats.sceneGpuMs > 0 ? lerp(stats.sceneGpuMs, ms, 0.2) : ms;
@@ -1132,6 +1235,7 @@ function frame(nowMs) {
   const geometryMatches = !!(curCam && prevCam) && sceneMatches(prevCam, curCam, 0.00001);
   const useInterpolation = interpolationRequested && state.sceneHistoryValidCount > 1 && geometryMatches;
   encodeComposite(encoder, sceneTextures[prev], sceneTextures[cur], useInterpolation ? blend : 1, useInterpolation);
+  encodeGas(encoder);
 
   let readBuffer = null;
   if (useTimestamps) {
@@ -1327,6 +1431,7 @@ function renderDock() {
   dock.querySelector('[data-role=view-section]').classList.toggle('disabled', settings.threeBody);
   dock.querySelector('[data-role=photo-info]').classList.toggle('selected', settings.photoInfoVisible);
   dock.querySelector('[data-role=sound]').classList.toggle('selected', settings.sound);
+  dock.querySelector('[data-role=gas]').classList.toggle('selected', settings.gas);
   for (const chip of dock.querySelectorAll('[data-language]')) chip.classList.toggle('selected', chip.dataset.language === settings.language);
   dock.querySelector('[data-role=keys]').textContent = t(HANDHELD ? 'touchKeys' : 'keys');
   const picker = dock.querySelector('[data-role=picker]');
@@ -1469,6 +1574,7 @@ function wireDock() {
   dock.querySelector('[data-role=three-body]').addEventListener('click', () => setThreeBody(true));
   dock.querySelector('[data-role=photo-info]').addEventListener('click', () => setPhotoInfoVisible(!settings.photoInfoVisible));
   dock.querySelector('[data-role=sound]').addEventListener('click', () => setSound(!settings.sound));
+  dock.querySelector('[data-role=gas]').addEventListener('click', () => setGas(!settings.gas));
   for (const chip of dock.querySelectorAll('[data-language]')) chip.addEventListener('click', () => setUILanguage(chip.dataset.language));
   document.getElementById('dock-scrim').addEventListener('click', () => setDockVisible(false));
   wirePointer();
@@ -1722,6 +1828,9 @@ window.addEventListener('keydown', (e) => {
       break;
     case 'KeyS':
       setSound(!settings.sound);
+      break;
+    case 'KeyG':
+      setGas(!settings.gas);
       break;
     default:
       return;

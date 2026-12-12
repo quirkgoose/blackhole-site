@@ -1,32 +1,31 @@
-// The three holes' gravity at the middle of the frame, as a slow deep-sea drone (GravitySound.swift in the
-// macOS app does the same with the same numbers).
+// The three holes' gravity at a listening point (the gravity probe's point, or the middle of the frame),
+// as a slow deep-sea voice (GravitySound.swift in the macOS app does the same with the same numbers).
 //
-// Like LIGO's GW150914 "chirp" (whose 35-250 Hz wave is played shifted up to be heard) and NASA's Perseus
-// sonification (pressure waves raised 57 octaves), the pitch comes from the gravitational wave itself,
-// moved into hearing range:
-// - pitch: the wave's frequency (twice the closest pair's orbit; about 0.02-0.3 Hz as the simulation runs)
-//   raised 12 octaves, then squeezed toward 300 Hz so it sings between about 140 and 800 Hz, where
-//   humpback song moves. A close pass whips the pair round faster, so the call sweeps up as in a chirp,
-//   and down as they part;
-// - loudness: the wave's strain at the listener (both polarisations, the + one weighted so the voice
-//   swells and fades with the wave's own slow beat);
-// - brightness and the sea-floor rumble: the Newtonian pull at the listening point, so a hole sweeping
-//   past the middle of the frame opens the filter and lifts the rumble.
+// Sound is change: a pull that stays the same is silence, and the voice comes from how the pull changes
+// (three-body.js gravitySignal), moved into hearing range as LIGO's and NASA's sonifications move theirs:
+// - loudness: how fast the pull changes, |dg/dt|. A hole passing close, or a pair circling nearby, makes
+//   it swell; holes resting far away leave only a whisper, and none at all once nothing moves;
+// - pitch: the rate of that change, |dg/dt| / |g| (as a frequency: a hole circling at angular speed w
+//   gives about w / 2 pi), raised 15 octaves and squeezed toward 300 Hz so it sings between about 140
+//   and 900 Hz, where humpback song moves. A close fast pass sweeps it up, as in a chirp;
+// - brightness and the sea-floor rumble: the size of the pull, so a hole near the listener opens the
+//   filter (the rumble, too, only sounds while the pull changes);
 // - a merger: the last moments of a binary sweep up in pitch (the chirp), then the new hole rings down
 //   like a struck bell at a pitch set by its mass (a hole's ringdown frequency goes as 1 / mass, so a
 //   heavy remnant rings low), as loud as the mass the waves carried off.
 // Long glides, a slow wobble, a dark echo and a long reverb make it sound underwater.
 
-// Raises the wave's frequency by this much (12 octaves).
-const OCTAVE_SHIFT = 4096;
+// Raises the rate of change by this much (15 octaves).
+const OCTAVE_SHIFT = 32768;
 // Pitch = CENTER_HZ * (shifted frequency / CENTER_HZ)^PITCH_SQUEEZE, kept within [MIN_HZ, MAX_HZ].
 const CENTER_HZ = 300;
 const PITCH_SQUEEZE = 0.7;
 const MIN_HZ = 140;
 const MAX_HZ = 900;
-// Strain to loudness: log1p(strain / STRAIN_KNEE) / log1p(STRAIN_FULL / STRAIN_KNEE), up to 1.
-const STRAIN_KNEE = 0.5;
-const STRAIN_FULL = 6;
+// Change to loudness: log1p(change / CHANGE_KNEE) / log1p(CHANGE_FULL / CHANGE_KNEE), up to 1. Over a long
+// run (middle of the frame) the change is 0.04 half the time and above 0.5 a twentieth of it.
+const CHANGE_KNEE = 0.04;
+const CHANGE_FULL = 0.8;
 // Pull to brightness: (pull - PULL_LOW) / (PULL_HIGH - PULL_LOW), within [0, 1].
 const PULL_LOW = 0.25;
 const PULL_HIGH = 1.6;
@@ -37,7 +36,7 @@ const PULL_HIGH = 1.6;
 const CHIRP_RISE = 1.8;
 const CHIRP_SECONDS = 0.45;
 const RING_HZ = 420;
-const RING_MASS = 1.5;
+const RING_MASS = 1.2;
 const RING_SECONDS = 1.6;
 const RING_PER_RADIATED = 9;
 
@@ -47,14 +46,13 @@ export function mergerCall(mass, pitch) {
   return { from: pitch, peak: Math.max(pitch, ring) * CHIRP_RISE, ring };
 }
 
-export const soundMapping = { OCTAVE_SHIFT, CENTER_HZ, PITCH_SQUEEZE, MIN_HZ, MAX_HZ, STRAIN_KNEE, STRAIN_FULL, PULL_LOW, PULL_HIGH };
+export const soundMapping = { OCTAVE_SHIFT, CENTER_HZ, PITCH_SQUEEZE, MIN_HZ, MAX_HZ, CHANGE_KNEE, CHANGE_FULL, PULL_LOW, PULL_HIGH };
 
 // What to play for one gravitySignal(), `timeScale` being simulation time units per real second.
 export function soundTargets(signal, timeScale) {
-  const shifted = Math.max(signal.gwFrequency * timeScale * OCTAVE_SHIFT, 1);
+  const shifted = Math.max(signal.rate * timeScale * OCTAVE_SHIFT, 1);
   const pitch = Math.min(MAX_HZ, Math.max(MIN_HZ, CENTER_HZ * (shifted / CENTER_HZ) ** PITCH_SQUEEZE));
-  const loudness = (strain) => Math.min(1, Math.log1p(Math.abs(strain) / STRAIN_KNEE) / Math.log1p(STRAIN_FULL / STRAIN_KNEE));
-  const voice = 0.65 * loudness(signal.strainPlus) + 0.35 * loudness(Math.hypot(signal.strainPlus, signal.strainCross));
+  const voice = Math.min(1, Math.log1p(signal.change / CHANGE_KNEE) / Math.log1p(CHANGE_FULL / CHANGE_KNEE));
   const brightness = Math.min(1, Math.max(0, (signal.pull - PULL_LOW) / (PULL_HIGH - PULL_LOW)));
   return { pitch, voice, brightness };
 }
@@ -176,7 +174,7 @@ export function createGravitySound() {
     rumbleTone.type = 'lowpass';
     rumbleTone.frequency.value = 160;
     const rumble = ctx.createGain();
-    rumble.gain.value = 0.12;
+    rumble.gain.value = 0;
     noise.connect(rumbleTone).connect(rumble).connect(bus);
     noise.start(now);
 
@@ -203,13 +201,13 @@ export function createGravitySound() {
       }, 2500);
     },
     // Each frame: the simulation's gravitySignal() and its time units per real second, or null when there
-    // are no moving holes (only the rumble then).
+    // are no moving holes (silence then).
     update(signal, timeScale) {
       if (!ctx || !wanted) return;
       const now = ctx.currentTime;
       if (!signal) {
         nodes.voice.gain.setTargetAtTime(0, now, 1.5);
-        nodes.rumble.gain.setTargetAtTime(0.08, now, 1.5);
+        nodes.rumble.gain.setTargetAtTime(0, now, 1.5);
         return;
       }
       const { pitch, voice, brightness } = soundTargets(signal, timeScale);
@@ -222,9 +220,9 @@ export function createGravitySound() {
       for (const p of nodes.partials) p.osc.frequency.setTargetAtTime(pitch * p.ratio, now, 0.45);
       nodes.formant.frequency.setTargetAtTime(pitch * (1.8 + 1.4 * brightness), now, 0.9);
       nodes.body.frequency.setTargetAtTime(pitch * (1.6 + 3 * brightness), now, 0.6);
-      nodes.voice.gain.setTargetAtTime(0.05 + 0.5 * voice, now, 0.35);
+      nodes.voice.gain.setTargetAtTime(0.55 * voice, now, 0.35);
       nodes.rumbleTone.frequency.setTargetAtTime(120 + 260 * brightness, now, 0.8);
-      nodes.rumble.gain.setTargetAtTime(0.08 + 0.22 * brightness, now, 0.8);
+      nodes.rumble.gain.setTargetAtTime(voice * (0.1 + 0.2 * brightness), now, 0.8);
     },
   };
 }

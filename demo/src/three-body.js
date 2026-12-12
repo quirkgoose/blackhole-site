@@ -1,27 +1,27 @@
 // Three black holes pulling on each other (ThreeBodySimulation.swift in the macOS app, same numbers).
 //
 // Plain Newtonian three-body motion soon pairs two bodies up tight and flings the third away. Here:
-// - gravity is softened at short range, so most passes are gentle, and a stiff repulsive core keeps a
-//   passing pair apart (they bounce off rather than merge on a mere flyby);
+// - gravity is softened at short range, so most passes are gentle;
 // - soft walls just outside the visible frame push a body back once it nears an edge (a force growing
-//   with the square of how far it went in), so it can reach the corners but bounces back into the photo;
+//   with the square of how far it went in), so it can reach the corners but bounces back into the photo.
+//   The box is deep: it runs from far behind the middle to well toward the camera (Z_BACK, Z_FRONT), and
+//   its sides follow the view's perspective, so a hole near the camera is held in as tightly as one far
+//   away. With room in depth, two holes that line up on screen usually pass one behind the other;
 // - a speed limit (MAX_SPEED) eases off close-pass slingshots and flings;
-// - a close pair loses orbital energy to gravitational waves (INSPIRAL_GAIN), so it can be captured into
-//   a binary; while it stays close its core shrinks (INSPIRAL_TIME), so it spirals in and merges when
-//   their shadows touch (see merge()): the remnant keeps the momentum, loses a few percent of the mass to
+// - a close pair loses orbital energy to gravitational waves (INSPIRAL_GAIN), so a near pass can capture
+//   it into a binary that spirals in and merges when their shadows touch (see merge()): the remnant keeps the momentum, loses a few percent of the mass to
 //   the waves, gets a recoil kick, and its disk lines up with the pair's orbit. A new hole of a different
 //   mass then comes in from the edge of the frame, so there are always three.
 // Starting from a slightly tilted, unequal-mass figure-eight, the motion never repeats. Checked over 3000
-// time units (16:10 frame, default zoom): a merger every 46 s or so (half of them 27-64 s apart), screen
-// speed 0.5 scene units a second typically and 1.3 at the 99th percentile (brief bounces reach 1.6).
+// time units (16:10 frame, default zoom): a merger every 72 s or so (most 10-213 s apart), screen speed
+// 0.6 scene units a second typically and 1.3 at the 99th percentile.
 //
 // Each hole carries an accretion disk; another hole passing close raises tidal spiral arms on it and
 // turns the disk's spin axis (see PRECESSION_GAIN). A hole can also be grabbed and flung. gravitySignal()
-// is what a listener at the middle of the frame would pick up as they move (turned into sound by
-// gravity-sound.js).
+// is how the pull at a listening point changes as they move (turned into sound by gravity-sound.js).
 
 // Starting masses (simulation units, G = 1).
-const START_MASSES = [1.5, 0.9, 0.5];
+const START_MASSES = [1.2, 0.8, 0.45];
 // Each hole's lensing mass in the shader (its Schwarzschild radius in scene units) per unit of mass: in
 // proportion, so a hole twice as heavy looks twice the size (shadow, ring and disk alike).
 const LENSING_PER_MASS = 0.43;
@@ -29,8 +29,9 @@ const LENSING_PER_MASS = 0.43;
 export const SCENE_SCALE = 4.2;
 
 const SOFTENING = 1.2;
-const CORE_RADIUS = 0.8;
-const CORE_STIFFNESS = 150;
+// The box's depth in simulation units: how far behind the middle and toward the camera the walls stand.
+const Z_BACK = 10;
+const Z_FRONT = 5;
 const WALL_MARGIN = 0.9;
 const WALL_STRENGTH = 40;
 const MAX_STEP = 0.004;
@@ -60,13 +61,8 @@ const SPEED_RELAX = 0.05;
 // velocity at rate INSPIRAL_GAIN * mu * M^2 / (r^2 + INSPIRAL_SOFTENING^2)^2 per time unit (mu the
 // reduced mass, M the total), which removes energy at that rate for an orbit (v^2 ~ M / r), and keeps
 // the pair's momentum. Far apart it is nothing; a pair that comes close is soon captured and spirals in.
-const INSPIRAL_GAIN = 0.04;
+const INSPIRAL_GAIN = 0.01;
 const INSPIRAL_SOFTENING = 0.35;
-// A pair within CAPTURE_RANGE * CORE_RADIUS of each other is a binary closing in: its core shrinks to
-// nothing over INSPIRAL_TIME time units of staying that close (and grows back twice as fast if they part),
-// so the two circle each other ever closer and merge (about 15 s on screen).
-const CAPTURE_RANGE = 1.2;
-const INSPIRAL_TIME = 16;
 // Two holes merge when their centres are within MERGE_SHADOWS * (sum of their Schwarzschild radii): about
 // where their shadows (2.6 radii across each) touch.
 const MERGE_SHADOWS = 1.5;
@@ -82,11 +78,11 @@ const KICK_GAIN = 17;
 // can no longer shine around one (King 2016: the disk breaks up under its own gravity before reaching the
 // innermost stable orbit), so growth by gas stops there. Here a merger that would pass MAX_MASS stops at it
 // (the rest counted as radiated), which also keeps the biggest disk within the frame.
-const MAX_MASS = 2.0;
+const MAX_MASS = 1.4;
 // A new hole after each merger: a mass in [SPAWN_MASS_MIN, SPAWN_MASS_MAX] at least SPAWN_MASS_GAP away
 // from both others, coming in from near the edge of the frame. It fades in over SPAWN_FADE time units.
 const SPAWN_MASS_MIN = 0.35;
-const SPAWN_MASS_MAX = 1.2;
+const SPAWN_MASS_MAX = 1.0;
 const SPAWN_MASS_GAP = 0.15;
 const SPAWN_FADE = 0.6;
 // After a merger the remnant's disk feels the sudden mass loss (its gas is suddenly less bound, orbits
@@ -127,7 +123,7 @@ function quatAxisAngle(axis, angle) {
   return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)];
 }
 
-function quatRotate(q, v) {
+export function quatRotate(q, v) {
   // v + 2 q.xyz x (q.xyz x v + w v)
   const [x, y, z, w] = q;
   const t = [y * v[2] - z * v[1] + w * v[0], z * v[0] - x * v[2] + w * v[1], x * v[1] - y * v[0] + w * v[2]];
@@ -173,8 +169,10 @@ export function createThreeBody(random = Math.random) {
       for (const vector of vectors) vector[axis] -= center;
     }
   }
-  // Wall box half-size (x across the screen, y up, z toward the camera), fitted to the frame below.
-  const wall = [3.4, 2.1, 2.4];
+  // Wall box half-size across the screen and up at the middle's depth (fitted to the frame below), and the
+  // camera's distance from the middle (the sides close in toward it).
+  const wall = [3.4, 2.1];
+  let cameraDepth = 30 / SCENE_SCALE;
   // The hole being dragged, if any: { index, target } with the target in simulation units.
   let grab = null;
   const orientations = startOrientations();
@@ -186,8 +184,6 @@ export function createThreeBody(random = Math.random) {
   // Mergers so far, and the latest: { at (time), position (sim units), mass, radiated (mass) }.
   let mergers = 0;
   let lastMerger = null;
-  // How far each pair (i * 3 + j, i < j) has spiralled in: 0 apart, 1 merged.
-  const inspiral = new Array(9).fill(0);
 
   // Turns each disk's axis round the holes pulling on it (PRECESSION_GAIN), over dt time units.
   const precess = (dt) => {
@@ -212,10 +208,7 @@ export function createThreeBody(random = Math.random) {
       for (let j = i + 1; j < 3; j++) {
         const d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
         const r2 = dot(d, d);
-        const r = Math.sqrt(r2);
-        let strength = 1 / Math.pow(r2 + SOFTENING * SOFTENING, 1.5);
-        const core = CORE_RADIUS * (1 - inspiral[i * 3 + j]);
-        if (r < core) strength -= (CORE_STIFFNESS * (core - r)) / Math.max(r, 1e-3);
+        const strength = 1 / Math.pow(r2 + SOFTENING * SOFTENING, 1.5);
         const mass = m[i] + m[j];
         const reduced = (m[i] * m[j]) / mass;
         const drag = (INSPIRAL_GAIN * reduced * mass * mass) / (r2 + INSPIRAL_SOFTENING ** 2) ** 2;
@@ -230,10 +223,16 @@ export function createThreeBody(random = Math.random) {
       }
     }
     for (let i = 0; i < 3; i++) {
-      for (let k = 0; k < 3; k++) {
-        const over = Math.abs(p[i][k]) - (wall[k] - WALL_MARGIN);
+      // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
+      const perspective = Math.max(0.2, (cameraDepth - p[i][2]) / cameraDepth);
+      for (let k = 0; k < 2; k++) {
+        const over = Math.abs(p[i][k]) - (wall[k] - WALL_MARGIN) * perspective;
         if (over > 0) a[i][k] -= Math.sign(p[i][k]) * WALL_STRENGTH * over * over;
       }
+      const front = p[i][2] - (Z_FRONT - WALL_MARGIN);
+      if (front > 0) a[i][2] -= WALL_STRENGTH * front * front;
+      const back = -(Z_BACK - WALL_MARGIN) - p[i][2];
+      if (back > 0) a[i][2] += WALL_STRENGTH * back * back;
     }
     for (let i = 0; i < 3; i++) {
       if (grab && grab.index === i) continue;
@@ -280,7 +279,6 @@ export function createThreeBody(random = Math.random) {
     mergers += 1;
     lastMerger = { at: time, position, mass: remnant, radiated, capped: mass - radiated - remnant };
     if (grab && (grab.index === i || grab.index === j)) grab = null;
-    inspiral.fill(0);
     spawn(j);
   };
 
@@ -297,10 +295,12 @@ export function createThreeBody(random = Math.random) {
     let bestGap = -1;
     for (let tries = 0; tries < 16; tries++) {
       const angle = random() * 2 * Math.PI;
+      const depth = -0.6 * Z_BACK + random() * 0.6 * (Z_BACK + Z_FRONT);
+      const perspective = (cameraDepth - depth) / cameraDepth;
       const candidate = [
-        Math.cos(angle) * (wall[0] - WALL_MARGIN) * 0.85,
-        Math.sin(angle) * (wall[1] - WALL_MARGIN) * 0.85,
-        (random() - 0.5) * 0.8,
+        Math.cos(angle) * (wall[0] - WALL_MARGIN) * 0.85 * perspective,
+        Math.sin(angle) * (wall[1] - WALL_MARGIN) * 0.85 * perspective,
+        depth,
       ];
       const gap = Math.min(...others.map((k) => Math.hypot(candidate[0] - p[k][0], candidate[1] - p[k][1], candidate[2] - p[k][2])));
       if (gap > bestGap) {
@@ -321,14 +321,11 @@ export function createThreeBody(random = Math.random) {
     flares[j] = { at: -1e3, strength: 0 };
   };
 
-  // Moves each pair's inspiral on by dt, and merges a pair whose shadows touch.
-  const mergeTouching = (dt) => {
+  // Merges a pair whose shadows touch.
+  const mergeTouching = () => {
     for (let i = 0; i < 3; i++) {
       for (let j = i + 1; j < 3; j++) {
         const distance = Math.hypot(p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]);
-        const key = i * 3 + j;
-        if (distance < CAPTURE_RANGE * CORE_RADIUS) inspiral[key] = Math.min(1, inspiral[key] + dt / INSPIRAL_TIME);
-        else inspiral[key] = Math.max(0, inspiral[key] - (2 * dt) / INSPIRAL_TIME);
         if (distance < MERGE_SHADOWS * (schwarzschild(i) + schwarzschild(j))) {
           // The heavier hole's slot keeps the remnant.
           if (m[i] >= m[j]) merge(i, j);
@@ -372,6 +369,7 @@ export function createThreeBody(random = Math.random) {
       const halfHeight = (0.5 * fovScale * cameraDistance) / SCENE_SCALE;
       wall[0] = halfHeight * Math.max(aspect, 0.3) - 0.2;
       wall[1] = halfHeight - 0.2;
+      cameraDepth = cameraDistance / SCENE_SCALE;
     },
     // Advances by `duration` simulation time units (velocity Verlet in small steps).
     advance(duration) {
@@ -390,7 +388,7 @@ export function createThreeBody(random = Math.random) {
         for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) v[i][k] += 0.5 * dt * a[i][k];
         precess(dt);
         time += dt;
-        if (mergeTouching(dt)) a = accelerations();
+        if (mergeTouching()) a = accelerations();
         if (grab) {
           const speed = Math.hypot(...v[grab.index]);
           if (speed > MAX_FLING_SPEED) v[grab.index] = v[grab.index].map((x) => (x * MAX_FLING_SPEED) / speed);
@@ -406,6 +404,11 @@ export function createThreeBody(random = Math.random) {
       });
     },
     // Each hole's mass.
+    // What the gas around the holes needs (gas.js): each hole's position and velocity (simulation units),
+    // mass, disk orientation, and when it was born (a new time is a new hole in that slot).
+    gasSources() {
+      return [0, 1, 2].map((i) => ({ position: p[i], velocity: v[i], mass: m[i], orientation: orientations[i], born: born[i] }));
+    },
     masses() {
       return [...m];
     },
@@ -454,41 +457,32 @@ export function createThreeBody(random = Math.random) {
     // - pull: the size of the Newtonian pull at the listening point;
     // - separation: the closest pair's distance;
     // - merger: latestMerger() (its count tells a new one).
-    gravitySignal() {
-      let qxx = 0;
-      let qyy = 0;
-      let qxy = 0;
+    // What a listener at `listen` (scene units; the middle of the frame by default) feels as the holes
+    // move: the Newtonian pull g there (softened over LISTEN_SOFTENING), how fast it changes (|dg/dt|,
+    // exact from the holes' velocities: for d = hole - listener and s = |d|^2 + softening^2,
+    // dg/dt = sum m (v / s^1.5 - 3 d (d.v) / s^2.5)), and the rate of that change as a frequency,
+    // |dg/dt| / |g| / 2 pi (cycles per time unit). A pull that does not change gives no change and no
+    // frequency: silence.
+    gravitySignal(listen = [0, 0, 0]) {
+      const q = listen.map((x) => x / SCENE_SCALE);
       const pull = [0, 0, 0];
+      const change = [0, 0, 0];
+      const soft2 = LISTEN_SOFTENING ** 2;
       for (let i = 0; i < 3; i++) {
-        const [x, y] = p[i];
-        const [vx, vy] = v[i];
-        const [ax, ay] = a[i];
-        qxx += m[i] * 2 * (ax * x + vx * vx);
-        qyy += m[i] * 2 * (ay * y + vy * vy);
-        qxy += m[i] * (ax * y + x * ay + 2 * vx * vy);
-        const r2 = p[i][0] ** 2 + p[i][1] ** 2 + p[i][2] ** 2 + LISTEN_SOFTENING ** 2;
-        for (let k = 0; k < 3; k++) pull[k] += (m[i] * p[i][k]) / r2 ** 1.5;
-      }
-      let separation = Infinity;
-      let gwFrequency = 0;
-      for (let i = 0; i < 3; i++) {
-        for (let j = i + 1; j < 3; j++) {
-          const r = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
-          const w = [v[j][0] - v[i][0], v[j][1] - v[i][1], v[j][2] - v[i][2]];
-          const r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-          if (Math.sqrt(r2) >= separation) continue;
-          separation = Math.sqrt(r2);
-          const spin = Math.hypot(r[1] * w[2] - r[2] * w[1], r[2] * w[0] - r[0] * w[2], r[0] * w[1] - r[1] * w[0]);
-          // Angular speed spin / r^2; the wave runs at twice the orbit: 2 * omega / (2 pi).
-          gwFrequency = spin / Math.max(r2, 1e-6) / Math.PI;
+        const d = [p[i][0] - q[0], p[i][1] - q[1], p[i][2] - q[2]];
+        const s = dot(d, d) + soft2;
+        const dv = dot(d, v[i]);
+        for (let k = 0; k < 3; k++) {
+          pull[k] += (m[i] * d[k]) / s ** 1.5;
+          change[k] += m[i] * (v[i][k] / s ** 1.5 - (3 * d[k] * dv) / s ** 2.5);
         }
       }
+      const pullSize = Math.hypot(...pull);
+      const changeSize = Math.hypot(...change);
       return {
-        strainPlus: (qxx - qyy) / 2,
-        strainCross: qxy,
-        gwFrequency,
-        pull: Math.hypot(...pull),
-        separation,
+        pull: pullSize,
+        change: changeSize,
+        rate: changeSize / Math.max(pullSize, 0.05) / (2 * Math.PI),
         merger: this.latestMerger(),
       };
     },
