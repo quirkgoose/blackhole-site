@@ -37,7 +37,11 @@ struct Uniforms {
   photoMode: f32,
   photoAspect: f32,
   photoContain: f32,
-  _pad: f32,
+  // Three-body mode: three small holes (centre xyz, lensing mass w) in front of the flat photo.
+  threeBody: f32,
+  bodyA: vec4f,
+  bodyB: vec4f,
+  bodyC: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -424,6 +428,60 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
   return result;
 }
 
+// Bending toward one hole for a ray step (the step's length is the length of ray), as in the native
+// accelAroundMass: mass is the hole's Schwarzschild radius.
+fn accelAroundMass(pos: vec3f, ray: vec3f, center: vec4f) -> vec3f {
+  let relative = pos - center.xyz;
+  let h = cross(relative, ray);
+  let r2 = max(dot(relative, relative), 0.0001);
+  let invR = inverseSqrt(r2);
+  return -1.5 * max(center.w, 0.05) * dot(h, h) * relative * (invR / max(r2 * r2, 1e-5));
+}
+
+// traceThreeBodyColor in the native shader: lensing only, no disks. The step length follows the distance
+// to the nearest hole, so rays cross empty space in a few long steps and slow down where they bend.
+fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
+  var bodies = array<vec4f, 3>(u.bodyA, u.bodyB, u.bodyC);
+  var pos = startPos;
+  var direction = normalize(startDir);
+  var captured = false;
+  // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
+  var closest = 1000.0;
+  for (var i = 0; i < kMaxTraceSteps; i++) {
+    var nearest = 1000.0;
+    var leaving = true;
+    for (var b = 0; b < 3; b++) {
+      let relative = pos - bodies[b].xyz;
+      let distance = length(relative);
+      let mass = max(bodies[b].w, 0.05);
+      nearest = min(nearest, distance);
+      closest = min(closest, distance / mass);
+      if (distance < mass) {
+        captured = true;
+      }
+      leaving = leaving && dot(relative, direction) > 0.0;
+    }
+    if (captured || (leaving && nearest > 60.0)) {
+      break;
+    }
+    var ray = direction * clamp(nearest * 0.09, 0.02, 4.0);
+    var bend = vec3f(0.0);
+    for (var b = 0; b < 3; b++) {
+      bend += accelAroundMass(pos, ray, bodies[b]);
+    }
+    ray += bend;
+    pos += ray;
+    direction = normalize(ray);
+  }
+  let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +
+    exp(-pow((closest - 2.3) / 0.28, 2.0)) * 0.05;
+  var glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
+  if (captured) {
+    return glow * smoothstep(1.08, 1.48, closest);
+  }
+  return clamp(photoBackgroundDisplay(direction) + glow, vec3f(0.0), vec3f(1.0));
+}
+
 @fragment
 fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   let aspect = u.resolution.x / max(u.resolution.y, 1.0);
@@ -431,6 +489,9 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   uv.x *= aspect;
   let screenRadius = length(uv);
   let rayDir = normalize(u.forward + u.right * (-uv.x * u.fovScale) + u.up * (uv.y * u.fovScale));
+  if (u.threeBody > 0.5) {
+    return vec4f(threeBodyColor(u.cameraPos, rayDir), 1.0);
+  }
   let traceStepsU = i32(u.traceSteps);
 
   let singleZoomOutBoost = smoothstep(1.08, 2.12, u.fovScale);

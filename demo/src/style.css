@@ -194,7 +194,8 @@ button {
   gap: 8px;
   margin-bottom: 8px;
 }
-.row.disabled {
+.row.disabled,
+.dock-section.disabled {
   opacity: 0.4;
   pointer-events: none;
 }

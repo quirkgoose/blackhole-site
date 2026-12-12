@@ -5,6 +5,7 @@
 import { sceneShader, compositeShader } from './shaders.js';
 import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
 import { languages, setLanguage, t, translatePage } from './i18n.js';
+import { createThreeBody } from './three-body.js';
 
 // ---------------------------------------------------------------------------------------------------
 // Settings (SettingsStore.swift)
@@ -51,6 +52,7 @@ function loadSettings() {
     // Follow mode: the hole glides after the pointer, and the pointer's spot sets the viewing angle
     // (DesktopModeController's follow-mouse option). Takes precedence over hover and manual control.
     followPointer: false,
+    threeBody: false,
     hoverAngleLocked: true,
     hoverSpeed: 0.6,
     backgroundBrightness: 1.0,
@@ -71,6 +73,7 @@ function loadSettings() {
   if (params.has('bg')) s.fixedBackgroundID = params.get('bg');
   if (params.has('hover')) s.autoHoverEnabled = params.get('hover') !== '0';
   if (params.has('follow')) s.followPointer = params.get('follow') !== '0';
+  if (params.has('three')) s.threeBody = params.get('three') !== '0';
   if (params.has('lang')) s.language = params.get('lang');
   if (!languages.includes(s.language)) s.language = 'en';
   if (!PRESETS[s.preset]) s.preset = 'light';
@@ -292,6 +295,7 @@ function buildScene(dt) {
   const autoHoverPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : baseHover.pitch + state.hoverPitchOffset;
   const smoothing = 1 - Math.exp(-dt * 2.0);
 
+  if (settings.threeBody) return buildThreeBodyScene(dt);
   if (settings.followPointer) return buildFollowScene(dt, distance);
   if (hoverActive) {
     const targetPitch = clamp(autoHoverPitch, -0.58, 0.58);
@@ -302,6 +306,27 @@ function buildScene(dt) {
   const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
   camera.frameOffset = hoverActive ? (state.hoverFrameAnchor ? [...state.hoverFrameAnchor] : orbitFrameOffset) : easedManualFrameOffset(dt);
   return camera;
+}
+
+// Three-body mode: a fixed front view twice as far back, so the walls in three-body.js line up with the
+// edges of the photo; the holes move, the camera does not.
+const threeBody = createThreeBody();
+function threeBodyCameraDistance() {
+  return effectiveCameraDistance() + CAMERA_DISTANCE;
+}
+function buildThreeBodyScene(dt) {
+  const distance = threeBodyCameraDistance();
+  threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, effectiveFovScale());
+  // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
+  threeBody.advance(Math.max(dt, 0) * 0.3);
+  return {
+    cameraPosition: [0, 0, distance],
+    forward: [0, 0, -1],
+    right: [1, 0, 0],
+    up: [0, 1, 0],
+    frameOffset: [0, 0],
+    bodies: threeBody.sceneBodies(),
+  };
 }
 
 // Follow mode (MouseFollower in DesktopWallpaperMode.swift): the hole eases toward the pointer; higher on
@@ -371,6 +396,8 @@ function setPointerTarget(clientX, clientY) {
 function sceneMatches(a, b, tol) {
   const t2 = tol * tol;
   const d2 = (x, y) => x.reduce((s, v, i) => s + (v - y[i]) ** 2, 0);
+  // Three-body frames differ even with the camera still: never blend two of them.
+  if (a.bodies || b.bodies) return false;
   return (
     d2(a.cameraPosition, b.cameraPosition) <= t2 &&
     d2(a.forward, b.forward) <= t2 &&
@@ -596,7 +623,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 192, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 
@@ -630,7 +657,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(36);
+const uniformData = new Float32Array(48);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -663,6 +690,8 @@ function writeSceneUniforms(size, scene) {
   u[32] = envLayout.photo ? 1 : 0;
   u[33] = envLayout.aspect;
   u[34] = envLayout.contain ? 1 : 0;
+  u[35] = scene.bodies ? 1 : 0;
+  if (scene.bodies) scene.bodies.forEach((body, i) => u.set(body, 36 + i * 4));
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
 
@@ -720,7 +749,7 @@ function requestSky() {
     generation: skyGeneration,
     id: entry.id,
     urls: backgroundSourceURLs(entry),
-    layout: settings.followPointer ? 'photo' : 'sky',
+    layout: settings.followPointer || settings.threeBody ? 'photo' : 'sky',
     // Long edge kept after resizing: a cover-filled photo is drawn up to the sky width, so keep that much.
     maxEdge: maxTextureEdge,
     maxTextureEdge,
@@ -1146,6 +1175,9 @@ function renderDock() {
   dock.querySelector('[data-role=brightness-value]').textContent = `${settings.backgroundBrightness.toFixed(2)}x`;
   dock.querySelector('[data-role=hover-row]').classList.toggle('disabled', !settings.autoHoverEnabled || settings.followPointer);
   dock.querySelector('[data-role=hud]').classList.toggle('selected', settings.hudVisible);
+  dock.querySelector('[data-role=single]').classList.toggle('selected', !settings.threeBody);
+  dock.querySelector('[data-role=three-body]').classList.toggle('selected', settings.threeBody);
+  dock.querySelector('[data-role=view-section]').classList.toggle('disabled', settings.threeBody);
   dock.querySelector('[data-role=photo-info]').classList.toggle('selected', settings.photoInfoVisible);
   for (const chip of dock.querySelectorAll('[data-language]')) chip.classList.toggle('selected', chip.dataset.language === settings.language);
   dock.querySelector('[data-role=keys]').textContent = t(HANDHELD ? 'touchKeys' : 'keys');
@@ -1184,6 +1216,17 @@ function buildPicker() {
     group.appendChild(grid);
     picker.appendChild(group);
   }
+}
+
+function setThreeBody(enabled) {
+  if (settings.threeBody === enabled) return;
+  settings.threeBody = enabled;
+  // Three-body shows the photo flat; the other views may need the sky panorama back (or keep the photo
+  // for follow mode).
+  if (firstSkyLoaded) requestSky();
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
 }
 
 function setHudVisible(visible) {
@@ -1255,6 +1298,8 @@ function wireDock() {
     renderDock();
   });
   dock.querySelector('[data-role=hud]').addEventListener('click', () => setHudVisible(!settings.hudVisible));
+  dock.querySelector('[data-role=single]').addEventListener('click', () => setThreeBody(false));
+  dock.querySelector('[data-role=three-body]').addEventListener('click', () => setThreeBody(true));
   dock.querySelector('[data-role=photo-info]').addEventListener('click', () => setPhotoInfoVisible(!settings.photoInfoVisible));
   for (const chip of dock.querySelectorAll('[data-language]')) chip.addEventListener('click', () => setUILanguage(chip.dataset.language));
   document.getElementById('dock-scrim').addEventListener('click', () => setDockVisible(false));
@@ -1431,6 +1476,7 @@ const shortcutKeys = {
   f: 'KeyF',
   c: 'KeyC',
   i: 'KeyI',
+  t: 'KeyT',
 };
 
 window.addEventListener('keydown', (e) => {
@@ -1480,6 +1526,9 @@ window.addEventListener('keydown', (e) => {
       break;
     case 'KeyI':
       setPhotoInfoVisible(!settings.photoInfoVisible);
+      break;
+    case 'KeyT':
+      setThreeBody(!settings.threeBody);
       break;
     default:
       return;
