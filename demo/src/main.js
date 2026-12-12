@@ -54,7 +54,11 @@ function loadSettings() {
     // Follow mode: the hole glides after the pointer, and the pointer's spot sets the viewing angle
     // (DesktopModeController's follow-mouse option). Takes precedence over hover and manual control.
     followPointer: false,
-    threeBody: false,
+    // How many black holes (1: the single hole; 2 or 3: holes pulling on each other, three-body.js), and
+    // the view: 'sky' (the 360-degree sky around the hole) or 'fixed' (the photo flat behind it, turned
+    // to fill the screen).
+    holeCount: 1,
+    view: 'sky',
     // The holes' gravity as a deep-sea drone (gravity-sound.js); starts on the first click or key.
     sound: false,
     // Gas torn off the disks in three-body mode (gas.js).
@@ -79,7 +83,18 @@ function loadSettings() {
   if (params.has('bg')) s.fixedBackgroundID = params.get('bg');
   if (params.has('hover')) s.autoHoverEnabled = params.get('hover') !== '0';
   if (params.has('follow')) s.followPointer = params.get('follow') !== '0';
-  if (params.has('three')) s.threeBody = params.get('three') !== '0';
+  // Saved before the hole count and view were separate: three-body meant three holes over the photo, and
+  // follow mode the photo too.
+  if (saved.threeBody) Object.assign(s, { holeCount: 3, view: 'fixed' });
+  if (s.followPointer) s.view = 'fixed';
+  delete s.threeBody;
+  if (params.has('three') && params.get('three') !== '0') Object.assign(s, { holeCount: 3, view: 'fixed' });
+  if (params.has('holes')) s.holeCount = Number(params.get('holes'));
+  if (params.has('view')) s.view = params.get('view');
+  s.holeCount = [1, 2, 3].includes(Number(s.holeCount)) ? Number(s.holeCount) : 1;
+  if (s.view !== 'fixed') s.view = 'sky';
+  // Follow mode moves the one hole; several holes move by themselves.
+  if (s.holeCount > 1) s.followPointer = false;
   if (params.has('lang')) s.language = params.get('lang');
   if (!languages.includes(s.language)) s.language = 'en';
   if (!PRESETS[s.preset]) s.preset = 'light';
@@ -301,9 +316,9 @@ function buildScene(dt) {
   const autoHoverPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : baseHover.pitch + state.hoverPitchOffset;
   const smoothing = 1 - Math.exp(-dt * 2.0);
 
-  if (settings.threeBody) return buildThreeBodyScene(dt);
-  gravitySound.update(null, THREE_BODY_TIME_SCALE);
-  if (settings.followPointer) return buildFollowScene(dt, distance);
+  if (multiHole() && settings.view === 'fixed') return buildThreeBodyScene(dt);
+  if (!multiHole()) gravitySound.update(null, THREE_BODY_TIME_SCALE);
+  if (settings.followPointer && !multiHole()) return buildFollowScene(dt, distance);
   if (hoverActive) {
     const targetPitch = clamp(autoHoverPitch, -0.58, 0.58);
     state.cameraYaw += (autoHoverYaw - state.cameraYaw) * smoothing;
@@ -311,14 +326,20 @@ function buildScene(dt) {
   }
   state.cameraRoll *= Math.exp(-Math.max(dt, 0) / 0.5);
   const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
+  // Several holes in the 360-degree view: they stay framed as in the fixed view, and the sky behind turns
+  // with the view instead (the holes' box turns with the camera).
+  if (multiHole()) return buildThreeBodyScene(dt, camera);
   camera.frameOffset = hoverActive ? (state.hoverFrameAnchor ? [...state.hoverFrameAnchor] : orbitFrameOffset) : easedManualFrameOffset(dt);
   return camera;
 }
 
 // Three-body mode: a fixed front view twice as far back, so the walls in three-body.js line up with the
 // edges of the photo; the holes move, the camera does not.
-const threeBody = createThreeBody();
-const gas = createGas();
+let threeBody = createThreeBody(Math.random, Math.max(settings.holeCount, 2));
+let gas = createGas();
+// Two or three holes run in three-body.js; one is the single hole.
+const multiHole = () => settings.holeCount > 1;
+const photoLayoutWanted = () => settings.view === 'fixed';
 const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
 // Zoom changes the field of view only, relative to the default zoom (field of view 1 there).
@@ -414,7 +435,9 @@ function generateMipmaps(texture) {
 // Simulation time units per real second.
 const THREE_BODY_TIME_SCALE = 0.3;
 
-function buildThreeBodyScene(dt) {
+// `sky`, in the 360-degree view: the camera whose axes the sky is seen along (shaders.js turns each ray
+// from the holes' box into it).
+function buildThreeBodyScene(dt, sky = null) {
   const distance = THREE_BODY_CAMERA_DISTANCE;
   const fovScale = threeBodyFovScale();
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale);
@@ -427,6 +450,7 @@ function buildThreeBodyScene(dt) {
     forward: [0, 0, -1],
     right: [1, 0, 0],
     up: [0, 1, 0],
+    sky: sky ? { forward: sky.forward, right: sky.right, up: sky.up } : null,
     frameOffset: [0, 0],
     fovScale,
     bodies: threeBody.sceneBodies(),
@@ -756,7 +780,7 @@ async function initGPU() {
   });
 
   createGasPipeline();
-  sceneUniformBuffer = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 368, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
@@ -800,7 +824,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(80);
+const uniformData = new Float32Array(92);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -843,6 +867,12 @@ function writeSceneUniforms(size, scene) {
     u.set([...scene.disks.diskFlareRadius, 0], 72);
   }
   u.set(scene.mergerWave || [0, 0, 0, 0], 76);
+  // Several holes in the 360-degree view: the sky camera's axes (the holes are traced in their own fixed
+  // frame, and each escaping ray is turned into the sky by these).
+  const sky = scene.sky || { forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
+  u.set(sky.forward, 80);
+  u.set(sky.right, 84);
+  u.set(sky.up, 88);
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
 
@@ -891,7 +921,13 @@ function showBadge(text, seconds) {
   if (seconds) badgeTimer = setTimeout(() => (loadBadge.hidden = true), seconds * 1000);
 }
 
+let skyRequestedLandscape = null;
+function canvasLandscape() {
+  return canvas.clientWidth >= canvas.clientHeight;
+}
+
 function requestSky() {
+  skyRequestedLandscape = canvasLandscape();
   const entry = backgroundCatalog.find((b) => b.id === settings.fixedBackgroundID) || backgroundCatalog[0];
   skyGeneration += 1;
   skyEntry = entry;
@@ -900,7 +936,9 @@ function requestSky() {
     generation: skyGeneration,
     id: entry.id,
     urls: backgroundSourceURLs(entry),
-    layout: settings.followPointer || settings.threeBody ? 'photo' : 'sky',
+    layout: photoLayoutWanted() ? 'photo' : 'sky',
+    // The photo is turned to suit the screen's orientation (see resizeCanvas).
+    screenAspect: canvasLandscape() ? 2 : 0.5,
     // Long edge kept after resizing: a cover-filled photo is drawn up to the sky width, so keep that much.
     maxEdge: maxTextureEdge,
     maxTextureEdge,
@@ -1042,10 +1080,14 @@ function encodeComposite(encoder, previous, current, blend, useInterpolation) {
   pass.end();
 }
 
-// Torn gas (gas.js): each particle a soft dot a pixel or so across, added on top of the finished frame.
-// Same camera as the three-body scene (see threeBodyScreenPoint): a particle behind a hole's shadow is
-// hidden; gas is not lensed.
-const GAS_DOT_PIXELS = 1.6;
+// Torn gas (gas.js): each particle a soft dot a few pixels across, added on top of the finished frame.
+// Same camera as the three-body scene (see threeBodyScreenPoint). Gas behind a hole is lensed as a point
+// lens would show it: seen at the primary image, theta = beta (1 + sqrt(1 + 4 thetaE^2 / beta^2)) / 2 for
+// angular offset beta from the hole and Einstein radius thetaE^2 = 2 rs D_ls / (D_l D_s) (rs the hole's
+// Schwarzschild radius, D_l, D_s the hole's and the gas's depth, D_ls the gap), and brightened by that
+// image's magnification (u^2 + 2) / (u sqrt(u^2 + 4)) / 2 + 1/2, u = beta / thetaE (capped). The fainter
+// second image inside the ring is left out, and gas that lands on a shadow is hidden.
+const GAS_DOT_PIXELS = 3.2;
 function createGasPipeline() {
   const module = device.createShaderModule({
     code: `
@@ -1053,35 +1095,41 @@ function createGasPipeline() {
       @group(0) @binding(0) var<uniform> g: GasUniforms;
       @group(0) @binding(1) var<storage, read> particles: array<vec4f>;
       struct V { @builtin(position) position: vec4f, @location(0) corner: vec2f, @location(1) brightness: f32 };
-      fn project(p: vec3f) -> vec3f {
-        let depth = g.view.z - p.z;
-        return vec3f(-2.0 * p.x / (depth * g.view.y * g.view.x), -2.0 * p.y / (depth * g.view.y), depth);
-      }
       @vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
         var corners = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1));
         let particle = particles[ii];
         var out: V;
         out.corner = corners[vi];
         out.brightness = particle.w;
-        let screen = project(particle.xyz);
-        if (screen.z < 0.5) {
+        let depth = g.view.z - particle.z;
+        if (depth < 0.5) {
           out.position = vec4f(2.0, 2.0, 0.0, 1.0);
           return out;
         }
+        // Angular position (tangent of the angle from the view axis).
+        var angle = particle.xy / depth;
         for (var h = 0; h < 3; h++) {
           let hole = g.holes[h];
-          if (hole.w <= 0.0) { continue; }
-          let holeScreen = project(hole.xyz);
-          if (holeScreen.z >= screen.z) { continue; }
-          let offset = (screen.xy - holeScreen.xy) * vec2f(g.view.x, 1.0) * 0.5;
-          if (length(offset) < 2.6 * hole.w / (holeScreen.z * g.view.y)) { out.brightness = 0.0; }
+          let holeDepth = g.view.z - hole.z;
+          if (hole.w <= 0.0 || holeDepth < 0.5 || holeDepth >= depth) { continue; }
+          let beta = angle - hole.xy / holeDepth;
+          let betaLength = max(length(beta), 1e-6);
+          let einstein2 = 2.0 * hole.w * (depth - holeDepth) / (holeDepth * depth);
+          let theta = betaLength * (1.0 + sqrt(1.0 + 4.0 * einstein2 / (betaLength * betaLength))) * 0.5;
+          angle = hole.xy / holeDepth + beta / betaLength * theta;
+          let u2 = betaLength * betaLength / max(einstein2, 1e-12);
+          let magnification = (u2 + 2.0) / (sqrt(u2) * sqrt(u2 + 4.0)) * 0.5 + 0.5;
+          out.brightness *= min(magnification, 4.0);
+          if (theta < 2.6 * hole.w / holeDepth) { out.brightness = 0.0; }
         }
-        out.position = vec4f(screen.xy + out.corner * g.dot.xy, 0.0, 1.0);
+        // Gas in front of a hole but on its shadow stays visible; gas behind it is the lensed image above.
+        let screen = vec2f(-2.0 * angle.x / (g.view.y * g.view.x), -2.0 * angle.y / g.view.y);
+        out.position = vec4f(screen + out.corner * g.dot.xy, 0.0, 1.0);
         return out;
       }
       @fragment fn fs(in: V) -> @location(0) vec4f {
         let glow = exp(-dot(in.corner, in.corner) * 2.5) * in.brightness;
-        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * 0.6, 0.0);
+        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * 0.5, 0.0);
       }
     `,
   });
@@ -1110,7 +1158,7 @@ function createGasPipeline() {
 }
 
 function encodeGas(encoder) {
-  if (!settings.threeBody || !settings.gas) return;
+  if (!multiHole() || !settings.gas) return;
   const sources = threeBody.gasSources();
   const list = gas.drawList(sources);
   if (list.count === 0) return;
@@ -1152,6 +1200,8 @@ function resizeCanvas() {
   }
   drawableWidth = w;
   drawableHeight = h;
+  // A photo shown flat was turned for the screen's orientation; turning the screen asks for it again.
+  if (envLayout.photo && skyRequestedLandscape !== null && skyRequestedLandscape !== canvasLandscape()) requestSky();
 }
 
 function frame(nowMs) {
@@ -1335,6 +1385,7 @@ function setFollowPointer(enabled) {
   if (settings.followPointer === enabled) return;
   if (enabled) {
     settings.followPointer = true;
+    settings.view = 'fixed';
     const offset = state.lastSceneCamera ? viewForFrameOffset(state.lastSceneCamera.frameOffset) : [0, 0];
     state.followOffset = offset;
     state.pointerTarget = [...offset];
@@ -1426,9 +1477,12 @@ function renderDock() {
   dock.querySelector('[data-role=brightness-value]').textContent = `${settings.backgroundBrightness.toFixed(2)}x`;
   dock.querySelector('[data-role=hover-row]').classList.toggle('disabled', !settings.autoHoverEnabled || settings.followPointer);
   dock.querySelector('[data-role=hud]').classList.toggle('selected', settings.hudVisible);
-  dock.querySelector('[data-role=single]').classList.toggle('selected', !settings.threeBody);
-  dock.querySelector('[data-role=three-body]').classList.toggle('selected', settings.threeBody);
-  dock.querySelector('[data-role=view-section]').classList.toggle('disabled', settings.threeBody);
+  for (const chip of dock.querySelectorAll('[data-holes]')) chip.classList.toggle('selected', Number(chip.dataset.holes) === settings.holeCount);
+  dock.querySelector('[data-role=view-sky]').classList.toggle('selected', settings.view === 'sky');
+  dock.querySelector('[data-role=view-fixed]').classList.toggle('selected', settings.view === 'fixed');
+  // Several holes over the fixed photo have no camera to move; in the 360-degree view the camera turns the sky.
+  dock.querySelector('[data-role=view-section]').classList.toggle('disabled', multiHole() && settings.view === 'fixed');
+  dock.querySelector('[data-role=follow]').classList.toggle('disabled', multiHole());
   dock.querySelector('[data-role=photo-info]').classList.toggle('selected', settings.photoInfoVisible);
   dock.querySelector('[data-role=sound]').classList.toggle('selected', settings.sound);
   dock.querySelector('[data-role=gas]').classList.toggle('selected', settings.gas);
@@ -1471,12 +1525,25 @@ function buildPicker() {
   }
 }
 
-function setThreeBody(enabled) {
-  if (settings.threeBody === enabled) return;
-  settings.threeBody = enabled;
-  // Three-body shows the photo flat; the other views may need the sky panorama back (or keep the photo
-  // for follow mode).
-  if (firstSkyLoaded) requestSky();
+function setHoleCount(count) {
+  if (settings.holeCount === count) return;
+  settings.holeCount = count;
+  if (count > 1) {
+    threeBody = createThreeBody(Math.random, count);
+    gas = createGas();
+    if (settings.followPointer) settings.followPointer = false;
+  }
+  invalidateSceneCaches();
+  saveSettings();
+  renderDock();
+}
+
+// The 360-degree sky or the photo fixed flat behind the holes. Follow mode needs the photo.
+function setView(view) {
+  if (settings.view === view) return;
+  settings.view = view;
+  if (view === 'sky' && settings.followPointer) leaveFollowMode();
+  else if (firstSkyLoaded) requestSky();
   invalidateSceneCaches();
   saveSettings();
   renderDock();
@@ -1570,8 +1637,9 @@ function wireDock() {
     renderDock();
   });
   dock.querySelector('[data-role=hud]').addEventListener('click', () => setHudVisible(!settings.hudVisible));
-  dock.querySelector('[data-role=single]').addEventListener('click', () => setThreeBody(false));
-  dock.querySelector('[data-role=three-body]').addEventListener('click', () => setThreeBody(true));
+  for (const chip of dock.querySelectorAll('[data-holes]')) chip.addEventListener('click', () => setHoleCount(Number(chip.dataset.holes)));
+  dock.querySelector('[data-role=view-sky]').addEventListener('click', () => setView('sky'));
+  dock.querySelector('[data-role=view-fixed]').addEventListener('click', () => setView('fixed'));
   dock.querySelector('[data-role=photo-info]').addEventListener('click', () => setPhotoInfoVisible(!settings.photoInfoVisible));
   dock.querySelector('[data-role=sound]').addEventListener('click', () => setSound(!settings.sound));
   dock.querySelector('[data-role=gas]').addEventListener('click', () => setGas(!settings.gas));
@@ -1663,7 +1731,7 @@ function wirePointer() {
     canvas.setPointerCapture(e.pointerId);
     gesture = { id: e.pointerId, start: [e.clientX, e.clientY], last: [e.clientX, e.clientY], dragged: false };
     // Three-body: pressing on a hole grabs it; it follows the pointer and keeps its speed when let go.
-    if (settings.threeBody) {
+    if (multiHole()) {
       const hole = threeBodyHoleAt(e.clientX, e.clientY);
       if (hole >= 0) {
         gesture.hole = hole;
@@ -1676,7 +1744,7 @@ function wirePointer() {
   });
 
   canvas.addEventListener('pointermove', (e) => {
-    if (!gesture && settings.threeBody && e.pointerType === 'mouse') {
+    if (!gesture && multiHole() && e.pointerType === 'mouse') {
       canvas.classList.toggle('grabbable', threeBodyHoleAt(e.clientX, e.clientY) >= 0);
     }
     if (!gesture || e.pointerId !== gesture.id) return;
@@ -1824,7 +1892,10 @@ window.addEventListener('keydown', (e) => {
       setPhotoInfoVisible(!settings.photoInfoVisible);
       break;
     case 'KeyT':
-      setThreeBody(!settings.threeBody);
+      setHoleCount((settings.holeCount % 3) + 1);
+      break;
+    case 'KeyV':
+      setView(settings.view === 'sky' ? 'fixed' : 'sky');
       break;
     case 'KeyS':
       setSound(!settings.sound);

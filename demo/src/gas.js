@@ -123,6 +123,7 @@ export function createGas(random = Math.random) {
       });
       const span = Math.min(duration, 0.5);
       sources.forEach((source, i) => {
+        if (!source.mass) return;
         const missing = Math.min(RIM_PARTICLES - onRim[i], Math.ceil(RIM_FILL_RATE * span));
         if (missing > 0) seed(i, source, missing);
       });

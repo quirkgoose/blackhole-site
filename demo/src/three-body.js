@@ -156,12 +156,22 @@ const normalize = (a) => {
   return length > 1e-9 ? a.map((x) => x / length) : [0, 0, 0];
 };
 
-export function createThreeBody(random = Math.random) {
+// `count` holes (2 or 3; a slot without a hole has mass 0 and takes no part).
+export function createThreeBody(random = Math.random, count = 3) {
   const m = [...START_MASSES];
   const p = [[0.97000436, -0.24308753, 0.1], [-0.97000436, 0.24308753, -0.1], [0, 0, 0]];
   const third = [-0.93240737, -0.86473146, 0];
   // A third faster than the figure-eight orbit, so the holes range out toward the edges of the frame.
-  const v = [[-third[0] / 2, -third[1] / 2, 0.15], [-third[0] / 2, -third[1] / 2, -0.15], [...third]].map((q) => q.map((x) => x * 1.3));
+  let v = [[-third[0] / 2, -third[1] / 2, 0.15], [-third[0] / 2, -third[1] / 2, -0.15], [...third]].map((q) => q.map((x) => x * 1.3));
+  if (count === 2) {
+    // A loose, slightly eccentric, slightly tilted orbit (the circular speed at this distance, softened
+    // gravity included, is about 0.8).
+    m[2] = 0;
+    p[0] = [0.9, 0.1, 0.15];
+    p[1] = [-0.9, -0.1, -0.15];
+    const relative = 0.68;
+    v = [[0, (relative * m[1]) / (m[0] + m[1]), 0.05], [0, (-relative * m[0]) / (m[0] + m[1]), -0.05], [0, 0, 0]];
+  }
   const total = m[0] + m[1] + m[2];
   for (const vectors of [p, v]) {
     for (let axis = 0; axis < 3; axis++) {
@@ -206,6 +216,7 @@ export function createThreeBody(random = Math.random) {
     const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (let i = 0; i < 3; i++) {
       for (let j = i + 1; j < 3; j++) {
+        if (!m[i] || !m[j]) continue;
         const d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
         const r2 = dot(d, d);
         const strength = 1 / Math.pow(r2 + SOFTENING * SOFTENING, 1.5);
@@ -223,6 +234,7 @@ export function createThreeBody(random = Math.random) {
       }
     }
     for (let i = 0; i < 3; i++) {
+      if (!m[i]) continue;
       // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
       const perspective = Math.max(0.2, (cameraDepth - p[i][2]) / cameraDepth);
       for (let k = 0; k < 2; k++) {
@@ -235,7 +247,7 @@ export function createThreeBody(random = Math.random) {
       if (back > 0) a[i][2] += WALL_STRENGTH * back * back;
     }
     for (let i = 0; i < 3; i++) {
-      if (grab && grab.index === i) continue;
+      if ((grab && grab.index === i) || !m[i]) continue;
       const speed = Math.hypot(...v[i]);
       if (speed > MAX_SPEED) {
         const drag = (speed - MAX_SPEED) / SPEED_RELAX / speed;
@@ -285,7 +297,7 @@ export function createThreeBody(random = Math.random) {
   // A new hole in slot j: a mass unlike the others', near the edge of the frame where it is farthest from
   // both, drifting round the middle.
   const spawn = (j) => {
-    const others = [0, 1, 2].filter((k) => k !== j);
+    const others = [0, 1, 2].filter((k) => k !== j && m[k] > 0);
     let mass = SPAWN_MASS_MIN;
     for (let tries = 0; tries < 20; tries++) {
       mass = SPAWN_MASS_MIN + random() * (SPAWN_MASS_MAX - SPAWN_MASS_MIN);
@@ -312,7 +324,7 @@ export function createThreeBody(random = Math.random) {
     p[j] = best;
     // Round the middle at about the speed of a loose orbit there, a little inward.
     const radius = Math.hypot(best[0], best[1]);
-    const pull = m[others[0]] + m[others[1]];
+    const pull = others.reduce((sum, k) => sum + m[k], 0) || 1;
     const speed = Math.min(MAX_SPEED * 0.8, 0.8 * Math.sqrt(pull / Math.max(radius, 0.5)));
     const turn = random() < 0.5 ? -1 : 1;
     v[j] = [(-best[1] * turn - 0.3 * best[0]) / radius * speed, (best[0] * turn - 0.3 * best[1]) / radius * speed, 0];
@@ -325,6 +337,7 @@ export function createThreeBody(random = Math.random) {
   const mergeTouching = () => {
     for (let i = 0; i < 3; i++) {
       for (let j = i + 1; j < 3; j++) {
+        if (!m[i] || !m[j]) continue;
         const distance = Math.hypot(p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]);
         if (distance < MERGE_SHADOWS * (schwarzschild(i) + schwarzschild(j))) {
           // The heavier hole's slot keeps the remnant.
@@ -345,7 +358,7 @@ export function createThreeBody(random = Math.random) {
     for (let i = 0; i < 3; i++) {
       let strongest = 0;
       for (let j = 0; j < 3; j++) {
-        if (j === i) continue;
+        if (j === i || !m[i] || !m[j]) continue;
         const d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
         const radius = DISK_OUTER_RADII * schwarzschild(i);
         const tide = TIDE_GAIN * (m[j] / m[i]) * (radius / Math.hypot(...d)) ** 3;
@@ -395,9 +408,11 @@ export function createThreeBody(random = Math.random) {
         }
       }
     },
-    // Each hole as [x, y, z, lensing mass] in scene units, for the shader. A new hole grows in.
+    // Each hole as [x, y, z, lensing mass] in scene units, for the shader. A new hole grows in. An empty
+    // slot is put far behind the camera with no mass, where it bends no ray the camera sees.
     sceneBodies() {
       return p.map((q, i) => {
+        if (!m[i]) return [0, 0, 5000, 0];
         const fade = Math.min(1, Math.max(0, (time - born[i]) / SPAWN_FADE));
         const grow = fade * fade * (3 - 2 * fade);
         return [q[0] * SCENE_SCALE, q[1] * SCENE_SCALE, q[2] * SCENE_SCALE, LENSING_PER_MASS * m[i] * Math.max(grow, 0.02)];
@@ -447,16 +462,6 @@ export function createThreeBody(random = Math.random) {
         count: mergers,
       };
     },
-    // What the listening point picks up, in simulation units:
-    // - strainPlus, strainCross: the two polarisations of the gravitational wave reaching a listener on
-    //   the camera's line of sight (+z), from the quadrupole formula: the second time derivative of the
-    //   mass quadrupole, h+ = (Q''xx - Q''yy) / 2 and hx = Q''xy (the trace part drops out). Q'' is
-    //   exact from positions, speeds and accelerations, so drags and wall bounces show up too;
-    // - gwFrequency: twice the orbital frequency of the closest pair (cycles per time unit), the pitch of
-    //   the wave as a binary's chirp has it;
-    // - pull: the size of the Newtonian pull at the listening point;
-    // - separation: the closest pair's distance;
-    // - merger: latestMerger() (its count tells a new one).
     // What a listener at `listen` (scene units; the middle of the frame by default) feels as the holes
     // move: the Newtonian pull g there (softened over LISTEN_SOFTENING), how fast it changes (|dg/dt|,
     // exact from the holes' velocities: for d = hole - listener and s = |d|^2 + softening^2,

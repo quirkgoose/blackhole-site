@@ -10,7 +10,7 @@ const CACHE_NAME = 'blackhole-bg-v1';
 self.onmessage = async (event) => {
   // urls: the preferred source first, then smaller copies to fall back on. layout "photo" returns the
   // shrunk photo itself (follow mode draws it flat behind the hole) instead of the sky panorama.
-  const { generation, id, urls, maxEdge, maxTextureEdge, fit, layout } = event.data;
+  const { generation, id, urls, maxEdge, maxTextureEdge, fit, layout, screenAspect } = event.data;
   const post = (message, transfer) => self.postMessage({ generation, ...message }, transfer || []);
   try {
     const t0 = performance.now();
@@ -58,6 +58,17 @@ self.onmessage = async (event) => {
     const t2 = performance.now();
 
     if (layout === 'photo') {
+      // Turned a quarter turn when that lets it fill more of the screen: a portrait photo on a landscape
+      // screen, or the other way round (cover-filled, the screen then shows more of the photo).
+      if (screenAspect && (photo.width > photo.height) !== (screenAspect > 1) && photo.width !== photo.height) {
+        const turned = new OffscreenCanvas(photo.height, photo.width);
+        const context = turned.getContext('2d');
+        context.translate(photo.height, 0);
+        context.rotate(Math.PI / 2);
+        context.drawImage(photo, 0, 0);
+        photo.close();
+        photo = turned.transferToImageBitmap();
+      }
       const photoSize = `${photo.width}x${photo.height}`;
       post(
         {

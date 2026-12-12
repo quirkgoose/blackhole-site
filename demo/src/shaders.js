@@ -58,6 +58,11 @@ struct Uniforms {
   // A merger's gravitational wave crossing the photo (main.js): centre (photo screen position, as
   // photoScreenUV has it), the wavefront's radius in screen heights, and strength (0: none).
   mergerWave: vec4f,
+  // Several holes in the 360-degree view: the axes the sky is seen along (the holes' frame has the
+  // camera looking down -z, right +x, up +y).
+  skyForward: vec4f,
+  skyRight: vec4f,
+  skyUp: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -580,6 +585,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
     var stepLimit = 6.0;
     var sampleDisk = array<bool, 3>(false, false, false);
     for (var b = 0; b < 3; b++) {
+      if (bodies[b].w <= 0.0) { continue; }
       let relative = pos - bodies[b].xyz;
       let distance = length(relative);
       let mass = max(bodies[b].w, 0.05);
@@ -604,6 +610,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       // Bending still to come along a straight line: (m / p) * (1 - 1.5 c + 0.5 c^3).
       var tail = vec3f(0.0);
       for (var b = 0; b < 3; b++) {
+        if (bodies[b].w <= 0.0) { continue; }
         let relative = pos - bodies[b].xyz;
         let along = dot(relative, direction);
         let offset = relative - along * direction;
@@ -620,6 +627,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
     let midpoint = pos + ray * 0.5;
     var bend = vec3f(0.0);
     for (var b = 0; b < 3; b++) {
+      if (bodies[b].w <= 0.0) { continue; }
       bend += accelAroundMass(midpoint, ray, bodies[b]);
     }
     ray += bend;
@@ -663,6 +671,13 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   let rayDir = normalize(u.forward + u.right * (-uv.x * u.fovScale) + u.up * (uv.y * u.fovScale));
   if (u.threeBody > 0.5) {
     let trace = threeBodyColor(u.cameraPos, rayDir);
+    if (u.photoMode < 0.5) {
+      // 360-degree view: the escaping ray turned from the holes' frame into the sky's.
+      let d = trace.direction;
+      let skyDir = d.x * u.skyRight.xyz + d.y * u.skyUp.xyz - d.z * u.skyForward.xyz;
+      let sky = select(singleBackgroundDisplay(skyDir), vec3f(0.0), trace.captured);
+      return vec4f(clamp(sky + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
+    }
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
     let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope));
     let dx = dpdx(screenUV);
