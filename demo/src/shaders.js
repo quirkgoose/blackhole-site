@@ -482,14 +482,17 @@ fn nearestOnStream(pos: vec3f) -> StreamHit {
   hit.distance = 1e6;
   hit.along = 0.0;
   var a = streamPoint(0.0);
-  for (var k = 1; k <= kStreamSegments; k++) {
-    let b = streamPoint(f32(k) / f32(kStreamSegments));
+  // The count comes from a uniform (streamP2.w is always 0) so the compiler cannot unroll the loop:
+  // unrolled, it made every three-body frame about 50% slower in the native port, stream or not.
+  let segments = kStreamSegments + i32(u.streamP2.w);
+  for (var k = 1; k <= segments; k++) {
+    let b = streamPoint(f32(k) / f32(segments));
     let ab = b - a;
     let t = clamp(dot(pos - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
     let d = length(pos - (a + ab * t));
     if (d < hit.distance) {
       hit.distance = d;
-      hit.along = (f32(k - 1) + t) / f32(kStreamSegments);
+      hit.along = (f32(k - 1) + t) / f32(segments);
     }
     a = b;
   }
@@ -603,7 +606,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
     if (nearStream) {
       let density = streamDensity(nearestOnStream((previousPos + pos) * 0.5), streamWidth);
       let amount = density * length(pos - previousPos) / streamWidth;
-      disk.color += streamColor * amount * 5.0 * disk.alpha;
+      disk.color += streamColor * amount * 8.0 * disk.alpha;
       disk.alpha *= 1.0 - clamp(amount * 0.12, 0.0, 0.3);
     }
   }
