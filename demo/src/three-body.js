@@ -5,17 +5,20 @@
 // - a stiff repulsive core keeps every pair apart, so the holes never touch or merge;
 // - soft walls just outside the visible frame push a body back once it nears an edge (a force growing
 //   with the square of how far it went in), so it can reach the corners but bounces back into the photo.
-// Checked over 2000 time units (16:10 frame, as seen on screen): centres reach the edges, spend about 40%
-// of the time in the outer 40% of the frame and about 1% just past an edge; closest approach 0.68.
+// - a speed limit (MAX_SPEED) eases off close-pass slingshots and flings.
+// Checked over 2000 time units (16:10 frame, as seen on screen, default zoom): screen speed peaks at about
+// 1.2 scene units a second (half what it was without the limit), the centres spend about 11% of the time
+// in the outer 40% of the frame and never pass an edge; closest approach 0.71.
 // Starting from a slightly tilted, unequal-mass figure-eight, the motion stays bounded but never repeats.
 //
-// Each hole carries an accretion disk; another hole passing close raises tidal spiral arms on it. A hole
-// can also be grabbed and flung. gravitySignal() is what a listener at the middle of the frame would pick
+// Each hole carries an accretion disk; another hole passing close raises tidal spiral arms on it and
+// turns the disk's spin axis (see PRECESSION_GAIN). A hole can also be grabbed and flung. gravitySignal() is what a listener at the middle of the frame would pick
 // up as they move (turned into sound by gravity-sound.js).
 
-const MASSES = [1.0, 0.9, 0.8];
-// Lensing mass of each hole in the shader (its Schwarzschild radius in scene units).
-export const LENSING_MASSES = [0.46, 0.41, 0.37];
+const MASSES = [1.5, 0.9, 0.5];
+// Lensing mass of each hole in the shader (its Schwarzschild radius in scene units): in proportion to its
+// mass, so the heavy hole looks three times the size of the light one (shadow, ring and disk alike).
+export const LENSING_MASSES = MASSES.map((m) => 0.43 * m);
 // Scene units per simulation unit.
 export const SCENE_SCALE = 4.2;
 
@@ -39,21 +42,60 @@ const GRAB_STIFFNESS = 1500;
 const GRAB_DAMPING = 55;
 // 12 units per time unit is about 15 scene units a real second: a hole crosses the screen in 3 s, and a
 // fling at that speed carries it about 1.7 units past where the wall force starts before it turns.
-const MAX_FLING_SPEED = 12;
-// Each hole's disk tilt, as in the shader's threeBodyLocal: radians around x, then around z.
+const MAX_FLING_SPEED = 6;
+// Speed limit for every hole not being dragged, in simulation units per time unit: about half the top speed
+// the holes reached on their own (close passes whipped them across the screen). Faster than this, a drag
+// brings the speed back down over SPEED_RELAX time units, so flings and slingshots ease off instead of
+// stopping dead. Gentle orbits stay well under it (a close pair circles at about 0.4).
+const MAX_SPEED = 1.0;
+const SPEED_RELAX = 0.12;
+// Each hole's disk tilt at the start: radians around x, then around z (world to disk).
 const DISK_TILTS = [[0.30, 0.10], [-0.24, -0.16], [0.12, 0.26]];
+// A spinning disk is a gyroscope. Another hole's tide pulls on the disk's near and far sides unequally,
+// a torque (m / d^3) (n.d) (d x n) for disk axis n and unit direction d to a hole of mass m at distance d,
+// so the axis swings round d instead of tipping over (precession, as the Moon and Sun turn Earth's axis).
+// The axis turns at PRECESSION_GAIN * (m / d^3) (n.d) radians per time unit around d (d softened by
+// PRECESSION_SOFTENING). Strong enough that a close pass visibly turns a disk; the turns add up as the
+// holes move round, so each disk keeps wandering.
+const PRECESSION_GAIN = 0.6;
+const PRECESSION_SOFTENING = 0.5;
 
 // The listening point is the middle of the frame (the origin, where the centre of mass starts); a hole
 // right on it would make its pull blow up, so the pull is softened over this distance.
 const LISTEN_SOFTENING = 0.5;
 
-// A world direction in a disk's own frame (as the shader's threeBodyLocal has it).
-function worldToDisk(v, index) {
-  const [tx, tz] = DISK_TILTS[index];
-  const cz = Math.cos(tz), sz = Math.sin(tz), cx = Math.cos(tx), sx = Math.sin(tx);
-  const a = [v[0], v[1] * cx - v[2] * sx, v[1] * sx + v[2] * cx];
-  return [a[0] * cz - a[1] * sz, a[0] * sz + a[1] * cz, a[2]];
+// Quaternions [x, y, z, w]. Each disk's orientation turns its own frame (disk plane x-z, spin axis +y)
+// into the world.
+function quatMultiply(a, b) {
+  return [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+  ];
 }
+
+function quatAxisAngle(axis, angle) {
+  const s = Math.sin(angle / 2);
+  return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)];
+}
+
+function quatRotate(q, v) {
+  // v + 2 q.xyz x (q.xyz x v + w v)
+  const [x, y, z, w] = q;
+  const t = [y * v[2] - z * v[1] + w * v[0], z * v[0] - x * v[2] + w * v[1], x * v[1] - y * v[0] + w * v[2]];
+  return [v[0] + 2 * (y * t[2] - z * t[1]), v[1] + 2 * (z * t[0] - x * t[2]), v[2] + 2 * (x * t[1] - y * t[0])];
+}
+
+// A world direction in a disk's own frame (as the shader's threeBodyLocal has it).
+function worldToDisk(v, orientation) {
+  return quatRotate([-orientation[0], -orientation[1], -orientation[2], orientation[3]], v);
+}
+
+// The starting orientations: world to disk was a turn around x, then around z, so disk to world undoes
+// the z turn, then the x turn.
+const startOrientations = () =>
+  DISK_TILTS.map(([tx, tz]) => quatMultiply(quatAxisAngle([1, 0, 0], -tx), quatAxisAngle([0, 0, 1], -tz)));
 
 export function createThreeBody() {
   const p = [[0.97000436, -0.24308753, 0.1], [-0.97000436, 0.24308753, -0.1], [0, 0, 0]];
@@ -71,6 +113,25 @@ export function createThreeBody() {
   const wall = [3.4, 2.1, 2.4];
   // The hole being dragged, if any: { index, target } with the target in simulation units.
   let grab = null;
+  const orientations = startOrientations();
+
+  // Turns each disk's axis round the holes pulling on it (PRECESSION_GAIN), over dt time units.
+  const precess = (dt) => {
+    for (let i = 0; i < 3; i++) {
+      const axis = quatRotate(orientations[i], [0, 1, 0]);
+      for (let j = 0; j < 3; j++) {
+        if (j === i) continue;
+        const d = [p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]];
+        const distance = Math.hypot(...d);
+        const unit = d.map((x) => x / Math.max(distance, 1e-6));
+        const along = axis[0] * unit[0] + axis[1] * unit[1] + axis[2] * unit[2];
+        const rate = (PRECESSION_GAIN * MASSES[j] * along) / (distance * distance + PRECESSION_SOFTENING ** 2) ** 1.5;
+        orientations[i] = quatMultiply(quatAxisAngle(unit, rate * dt), orientations[i]);
+      }
+      const length = Math.hypot(...orientations[i]);
+      orientations[i] = orientations[i].map((x) => x / length);
+    }
+  };
 
   const accelerations = () => {
     const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
@@ -91,6 +152,14 @@ export function createThreeBody() {
       for (let k = 0; k < 3; k++) {
         const over = Math.abs(p[i][k]) - (wall[k] - WALL_MARGIN);
         if (over > 0) a[i][k] -= Math.sign(p[i][k]) * WALL_STRENGTH * over * over;
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      if (grab && grab.index === i) continue;
+      const speed = Math.hypot(...v[i]);
+      if (speed > MAX_SPEED) {
+        const drag = (speed - MAX_SPEED) / SPEED_RELAX / speed;
+        for (let k = 0; k < 3; k++) a[i][k] -= drag * v[i][k];
       }
     }
     if (grab) {
@@ -114,7 +183,7 @@ export function createThreeBody() {
         const tide = TIDE_GAIN * (MASSES[j] / MASSES[i]) * (radius / Math.hypot(...d)) ** 3;
         if (tide > strongest) {
           strongest = tide;
-          const local = worldToDisk(d, i);
+          const local = worldToDisk(d, orientations[i]);
           diskTideAngle[i] = Math.atan2(local[2], local[0]);
         }
       }
@@ -148,6 +217,7 @@ export function createThreeBody() {
         }
         a = accelerations();
         for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) v[i][k] += 0.5 * dt * a[i][k];
+        precess(dt);
         if (grab) {
           const speed = Math.hypot(...v[grab.index]);
           if (speed > MAX_FLING_SPEED) v[grab.index] = v[grab.index].map((x) => (x * MAX_FLING_SPEED) / speed);
@@ -168,9 +238,14 @@ export function createThreeBody() {
     get grabbedIndex() {
       return grab ? grab.index : -1;
     },
-    // For the shader: each disk's tidal arms (strength, and the raising hole's direction in the disk).
+    // For the shader: each disk's tidal arms (strength, and the raising hole's direction in the disk) and
+    // its orientation (a quaternion turning the disk's frame into the world).
     disks() {
-      return tides();
+      return { ...tides(), diskOrientations: orientations.map((q) => [...q]) };
+    },
+    // Each disk's spin axis in the world.
+    diskAxes() {
+      return orientations.map((q) => quatRotate(q, [0, 1, 0]));
     },
     // What the listening point picks up, in simulation units:
     // - strainPlus, strainCross: the two polarisations of the gravitational wave reaching a listener on

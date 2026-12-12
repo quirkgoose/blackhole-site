@@ -724,7 +724,7 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 224, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 272, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
@@ -768,7 +768,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(56);
+const uniformData = new Float32Array(68);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -806,6 +806,7 @@ function writeSceneUniforms(size, scene) {
   if (scene.disks) {
     u.set([...scene.disks.diskTide, 0], 48);
     u.set([...scene.disks.diskTideAngle, 0], 52);
+    scene.disks.diskOrientations.forEach((q, i) => u.set(q, 56 + i * 4));
   }
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }

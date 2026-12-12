@@ -46,6 +46,11 @@ struct Uniforms {
   // raising them, as an angle in the disk's own plane (atan2(z, x) in threeBodyLocal's frame).
   diskTides: vec4f,
   diskTideAngles: vec4f,
+  // Each three-body disk's orientation: a quaternion (xyz, w) turning the disk's frame (plane x-z, spin
+  // axis +y) into the world. It turns as the other holes' tides make the disk precess (three-body.js).
+  diskFrameA: vec4f,
+  diskFrameB: vec4f,
+  diskFrameC: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -495,17 +500,14 @@ fn accelAroundMass(pos: vec3f, ray: vec3f, center: vec4f) -> vec3f {
 
 // Each three-body hole's own frame: centred on it, in units of its Schwarzschild radius, and tilted a
 // little (a different way for each hole) so the three disks do not all lie in one plane.
+// A world point in hole index's disk frame, in the hole's own radii: the inverse of its orientation.
 fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
-  var tilts = array<vec2f, 3>(vec2f(0.30, 0.10), vec2f(-0.24, -0.16), vec2f(0.12, 0.26));
-  let tilt = tilts[index];
+  var frames = array<vec4f, 3>(u.diskFrameA, u.diskFrameB, u.diskFrameC);
+  let frame = frames[index];
   let v = (world - body.xyz) / max(body.w, 0.05);
-  // Around x (toward or away from the camera), then around z (sideways).
-  let cx = cos(tilt.x);
-  let sx = sin(tilt.x);
-  let a = vec3f(v.x, v.y * cx - v.z * sx, v.y * sx + v.z * cx);
-  let cz = cos(tilt.y);
-  let sz = sin(tilt.y);
-  return vec3f(a.x * cz - a.y * sz, a.x * sz + a.y * cz, a.z);
+  // Rotate by the conjugate: v + 2 q x (q x v + w v) with q = -xyz.
+  let q = -frame.xyz;
+  return v + 2.0 * cross(q, cross(q, v) + frame.w * v);
 }
 
 // traceThreeBodyColor in the native shader (see there for how the cost is kept down and how it was
