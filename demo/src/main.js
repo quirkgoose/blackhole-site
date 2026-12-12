@@ -5,7 +5,8 @@
 import { sceneShader, compositeShader } from './shaders.js';
 import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
 import { languages, setLanguage, t, translatePage } from './i18n.js';
-import { createThreeBody, GAS_GRID, COARSE_FACTOR, SCENE_SCALE } from './three-body.js';
+import { createThreeBody, SCENE_SCALE } from './three-body.js';
+import { createGravitySound } from './gravity-sound.js';
 
 // ---------------------------------------------------------------------------------------------------
 // Settings (SettingsStore.swift)
@@ -53,6 +54,8 @@ function loadSettings() {
     // (DesktopModeController's follow-mouse option). Takes precedence over hover and manual control.
     followPointer: false,
     threeBody: false,
+    // The holes' gravity as a deep-sea drone (gravity-sound.js); starts on the first click or key.
+    sound: false,
     hoverAngleLocked: true,
     hoverSpeed: 0.6,
     backgroundBrightness: 1.0,
@@ -296,6 +299,7 @@ function buildScene(dt) {
   const smoothing = 1 - Math.exp(-dt * 2.0);
 
   if (settings.threeBody) return buildThreeBodyScene(dt);
+  gravitySound.update(null, THREE_BODY_TIME_SCALE);
   if (settings.followPointer) return buildFollowScene(dt, distance);
   if (hoverActive) {
     const targetPitch = clamp(autoHoverPitch, -0.58, 0.58);
@@ -311,6 +315,7 @@ function buildScene(dt) {
 // Three-body mode: a fixed front view twice as far back, so the walls in three-body.js line up with the
 // edges of the photo; the holes move, the camera does not.
 const threeBody = createThreeBody();
+const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
 // Zoom changes the field of view only, relative to the default zoom (field of view 1 there).
 function threeBodyFovScale() {
@@ -356,19 +361,62 @@ function threeBodyPointerTarget(index, clientX, clientY) {
   return [-x * fov * depth, y * fov * depth, body[2]];
 }
 
-function uploadGas(gas) {
-  const [nx, ny, nz] = GAS_GRID;
-  device.queue.writeTexture({ texture: gasFineTexture }, gas.fine, { bytesPerRow: nx, rowsPerImage: ny }, [nx, ny, nz]);
-  const [cx, cy, cz] = GAS_GRID.map((x) => x / COARSE_FACTOR);
-  device.queue.writeTexture({ texture: gasCoarseTexture }, gas.coarse, { bytesPerRow: cx, rowsPerImage: cy }, [cx, cy, cz]);
-  return gas;
+// Fills a texture's mip levels from its first, each by drawing the one above at half size (linear filter).
+let mipPipeline;
+function generateMipmaps(texture) {
+  if (!mipPipeline) {
+    const module = device.createShaderModule({
+      code: `
+        struct V { @builtin(position) position: vec4f, @location(0) uv: vec2f };
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+          let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+          var out: V;
+          out.position = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+          out.uv = vec2f(p.x, 1.0 - p.y);
+          return out;
+        }
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linearSampler: sampler;
+        @fragment fn fs(in: V) -> @location(0) vec4f { return textureSampleLevel(source, linearSampler, in.uv, 0.0); }
+      `,
+    });
+    mipPipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: texture.format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+  }
+  const encoder = device.createCommandEncoder();
+  for (let level = 1; level < texture.mipLevelCount; level++) {
+    const bindGroup = device.createBindGroup({
+      layout: mipPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: texture.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }) },
+        { binding: 1, resource: clampSampler },
+      ],
+    });
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{ view: texture.createView({ baseMipLevel: level, mipLevelCount: 1 }), loadOp: 'clear', storeOp: 'store' }],
+    });
+    pass.setPipeline(mipPipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+  }
+  device.queue.submit([encoder.finish()]);
 }
+
+// Simulation time units per real second.
+const THREE_BODY_TIME_SCALE = 0.3;
+
 function buildThreeBodyScene(dt) {
   const distance = THREE_BODY_CAMERA_DISTANCE;
   const fovScale = threeBodyFovScale();
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
-  threeBody.advance(Math.max(dt, 0) * 0.3);
+  threeBody.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE);
+  gravitySound.update(threeBody.gravitySignal(), THREE_BODY_TIME_SCALE);
   return {
     cameraPosition: [0, 0, distance],
     forward: [0, 0, -1],
@@ -377,7 +425,7 @@ function buildThreeBodyScene(dt) {
     frameOffset: [0, 0],
     fovScale,
     bodies: threeBody.sceneBodies(),
-    gas: uploadGas(threeBody.gasState()),
+    disks: threeBody.disks(),
   };
 }
 
@@ -604,11 +652,9 @@ let compositePipeline;
 let sceneUniformBuffer;
 let compositeUniformBuffer;
 let clampSampler;
+let mipSampler;
 let envTexture;
 let colorMapTexture;
-// Three-body torn-off gas: density grids (three-body.js gasState), uploaded each three-body frame.
-let gasFineTexture;
-let gasCoarseTexture;
 let sceneTextures = [null, null];
 let sceneTextureSize = [0, 0];
 let maxTextureEdge = 8192;
@@ -678,16 +724,22 @@ async function initGPU() {
     primitive: { topology: 'triangle-list' },
   });
 
-  sceneUniformBuffer = device.createBuffer({ size: 272, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 224, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+  // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
+  // speckle back where the stretch is extreme.
+  mipSampler = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    maxAnisotropy: 4,
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
 
   envTexture = device.createTexture({ size: [1, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: envTexture }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
-  const gasTexture = (dims) =>
-    device.createTexture({ size: dims, dimension: '3d', format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-  gasFineTexture = gasTexture(GAS_GRID);
-  gasCoarseTexture = gasTexture(GAS_GRID.map((x) => x / COARSE_FACTOR));
   colorMapTexture = device.createTexture({ size: [256, 1], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
   device.queue.writeTexture({ texture: colorMapTexture }, buildColorMapData(), { bytesPerRow: 256 * 4 }, [256, 1]);
 
@@ -716,7 +768,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(68);
+const uniformData = new Float32Array(56);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -751,13 +803,9 @@ function writeSceneUniforms(size, scene) {
   u[34] = envLayout.contain ? 1 : 0;
   u[35] = scene.bodies ? 1 : 0;
   if (scene.bodies) scene.bodies.forEach((body, i) => u.set(body, 36 + i * 4));
-  if (scene.gas) {
-    const { diskOuter, diskGain, gridHalf, particleCount, diskTide, diskTideAngle } = scene.gas;
-    u.set([...diskOuter, 0], 48);
-    u.set([...diskGain, 0], 52);
-    u.set([...gridHalf, particleCount > 0 ? 1 : 0], 56);
-    u.set([...diskTide, 0], 60);
-    u.set([...diskTideAngle, 0], 64);
+  if (scene.disks) {
+    u.set([...scene.disks.diskTide, 0], 48);
+    u.set([...scene.disks.diskTideAngle, 0], 52);
   }
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
@@ -868,12 +916,17 @@ skyWorker.onmessage = (event) => {
   shownBackgroundID = skyEntry.id;
   saveSettings();
   const t0 = performance.now();
+  // Photos get mipmaps: in three-body mode lensing squeezes much of the photo into a pixel near a hole,
+  // and the shader reads it at that pixel's footprint (shaders.js photoFootprintDisplay).
+  const mipLevelCount = layout === 'photo' ? Math.floor(Math.log2(Math.max(sky.width, sky.height))) + 1 : 1;
   const texture = device.createTexture({
     size: [sky.width, sky.height],
     format: 'rgba8unorm',
+    mipLevelCount,
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
   device.queue.copyExternalImageToTexture({ source: sky }, { texture }, [sky.width, sky.height]);
+  if (mipLevelCount > 1) generateMipmaps(texture);
   envLayout.photo = layout === 'photo';
   envLayout.aspect = sky.width / Math.max(sky.height, 1);
   envLayout.contain = skyEntry.fit === 'contain';
@@ -919,8 +972,7 @@ function encodeScenePass(encoder, target, withTimestamps) {
       { binding: 1, resource: envTexture.createView() },
       { binding: 2, resource: colorMapTexture.createView() },
       { binding: 3, resource: clampSampler },
-      { binding: 4, resource: gasFineTexture.createView() },
-      { binding: 5, resource: gasCoarseTexture.createView() },
+      { binding: 4, resource: mipSampler },
     ],
   });
   const desc = {
@@ -1248,6 +1300,7 @@ function renderDock() {
   dock.querySelector('[data-role=three-body]').classList.toggle('selected', settings.threeBody);
   dock.querySelector('[data-role=view-section]').classList.toggle('disabled', settings.threeBody);
   dock.querySelector('[data-role=photo-info]').classList.toggle('selected', settings.photoInfoVisible);
+  dock.querySelector('[data-role=sound]').classList.toggle('selected', settings.sound);
   for (const chip of dock.querySelectorAll('[data-language]')) chip.classList.toggle('selected', chip.dataset.language === settings.language);
   dock.querySelector('[data-role=keys]').textContent = t(HANDHELD ? 'touchKeys' : 'keys');
   const picker = dock.querySelector('[data-role=picker]');
@@ -1296,6 +1349,25 @@ function setThreeBody(enabled) {
   invalidateSceneCaches();
   saveSettings();
   renderDock();
+}
+
+function setSound(enabled) {
+  settings.sound = enabled;
+  if (enabled) gravitySound.start().catch((error) => console.warn('sound', error));
+  else gravitySound.stop();
+  saveSettings();
+  renderDock();
+}
+
+// Browsers keep audio off until the page is clicked or typed into, so a saved "sound on" waits for that.
+function startSoundOnFirstGesture() {
+  const start = () => {
+    window.removeEventListener('pointerdown', start, true);
+    window.removeEventListener('keydown', start, true);
+    if (settings.sound && !gravitySound.playing) gravitySound.start().catch((error) => console.warn('sound', error));
+  };
+  window.addEventListener('pointerdown', start, true);
+  window.addEventListener('keydown', start, true);
 }
 
 function setHudVisible(visible) {
@@ -1370,6 +1442,7 @@ function wireDock() {
   dock.querySelector('[data-role=single]').addEventListener('click', () => setThreeBody(false));
   dock.querySelector('[data-role=three-body]').addEventListener('click', () => setThreeBody(true));
   dock.querySelector('[data-role=photo-info]').addEventListener('click', () => setPhotoInfoVisible(!settings.photoInfoVisible));
+  dock.querySelector('[data-role=sound]').addEventListener('click', () => setSound(!settings.sound));
   for (const chip of dock.querySelectorAll('[data-language]')) chip.addEventListener('click', () => setUILanguage(chip.dataset.language));
   document.getElementById('dock-scrim').addEventListener('click', () => setDockVisible(false));
   wirePointer();
@@ -1567,6 +1640,7 @@ const shortcutKeys = {
   c: 'KeyC',
   i: 'KeyI',
   t: 'KeyT',
+  s: 'KeyS',
 };
 
 window.addEventListener('keydown', (e) => {
@@ -1620,6 +1694,9 @@ window.addEventListener('keydown', (e) => {
     case 'KeyT':
       setThreeBody(!settings.threeBody);
       break;
+    case 'KeyS':
+      setSound(!settings.sound);
+      break;
     default:
       return;
   }
@@ -1639,6 +1716,7 @@ async function main() {
   }
   if (params.has('hud')) settings.hudVisible = params.get('hud') !== '0';
   wireDock();
+  startSoundOnFirstGesture();
   setDockVisible(false);
   resizeCanvas();
   requestSky();

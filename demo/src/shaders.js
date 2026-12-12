@@ -42,12 +42,6 @@ struct Uniforms {
   bodyA: vec4f,
   bodyB: vec4f,
   bodyC: vec4f,
-  // Three-body disk gas (three-body.js gasState): disk outer radius (in each hole's radii) and brightness
-  // per hole, and the torn-off gas: its density grids (gasFine, gasCoarse) cover the box from -gasHalf.xyz
-  // to +gasHalf.xyz (scene units); gasHalf.w is 1 when there is any gas.
-  diskOuters: vec4f,
-  diskGains: vec4f,
-  gasHalf: vec4f,
   // Tidal spiral arms on each three-body disk: strength (0 to about 0.85) and the direction of the hole
   // raising them, as an angle in the disk's own plane (atan2(z, x) in threeBodyLocal's frame).
   diskTides: vec4f,
@@ -58,8 +52,8 @@ struct Uniforms {
 @group(0) @binding(1) var envTex: texture_2d<f32>;
 @group(0) @binding(2) var colorMap: texture_2d<f32>;
 @group(0) @binding(3) var clampSampler: sampler;
-@group(0) @binding(4) var gasFine: texture_3d<f32>;
-@group(0) @binding(5) var gasCoarse: texture_3d<f32>;
+// Trilinear, a little anisotropic: photos (photo layout) carry mipmaps, read at a pixel's footprint.
+@group(0) @binding(4) var mipSampler: sampler;
 
 const kPi = 3.141592653589793;
 const kEventHorizonRadius = 1.0;
@@ -168,6 +162,11 @@ fn mirrorUnit(x: f32) -> f32 {
 // the hole's lensing moves across it. Rays bent past ~77 degrees keep moving outward linearly instead of
 // running off to infinity, and the photo is mirrored at its edges so strongly bent light still finds sky.
 fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
+  return photoFootprintDisplay(photoScreenUV(dir), vec2f(0.0), vec2f(0.0));
+}
+
+// Where the ray lands on the photo, before mirroring past its edges (see photoFootprintDisplay).
+fn photoScreenUV(dir: vec3f) -> vec2f {
   let ray = normalize(dir);
   let side = vec2f(-dot(ray, u.right), dot(ray, u.up));
   let sideLength = length(side);
@@ -186,7 +185,6 @@ fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
   // To photo texture coordinates, aspect-filled ("cover") or letterboxed ("contain"). The composite pass
   // shows this pass's texture flipped vertically (its uv.y = 0 at the bottom samples row 0), so screen.y
   // here grows toward the bottom of the display, as the photo's v does.
-  let screenUV = screen;
   let wider = u.photoAspect > aspect;
   var scale = vec2f(1.0);
   if (u.photoContain > 0.5) {
@@ -195,7 +193,17 @@ fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
   } else {
     scale = select(vec2f(1.0, u.photoAspect / aspect), vec2f(aspect / u.photoAspect, 1.0), wider);
   }
-  var uv = 0.5 + (screenUV - 0.5) * scale;
+  return 0.5 + (screen - 0.5) * scale;
+}
+
+// The photo averaged over the patch one screen pixel sees, dx and dy being how far photoScreenUV moves
+// to the next pixel across and down (zero: just the point). Near a hole's shadow lensing squeezes a big
+// part of the photo into a pixel; one point read from the full-size photo then flickers from pixel to pixel
+// (a speckled, crawling band around the shadow), where the average is a smooth colour. Measured before
+// mirroring: a ray bent far off screen lands on a mirrored copy, and the mirrored position barely changes
+// between pixels that land many copies apart.
+fn photoFootprintDisplay(screenUV: vec2f, dx: vec2f, dy: vec2f) -> vec3f {
+  var uv = screenUV;
   if (u.photoContain > 0.5) {
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
       return vec3f(0.0);
@@ -203,7 +211,7 @@ fn photoBackgroundDisplay(dir: vec3f) -> vec3f {
   } else {
     uv = vec2f(mirrorUnit(uv.x), mirrorUnit(uv.y));
   }
-  let sky = max(textureSampleLevel(envTex, clampSampler, uv, 0.0).rgb, vec3f(0.0));
+  let sky = max(textureSampleGrad(envTex, mipSampler, uv, dx, dy).rgb, vec3f(0.0));
   return clamp(sky * u.backgroundExposure, vec3f(0.0), vec3f(1.0));
 }
 
@@ -485,16 +493,18 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 // rest of the bending is added in closed form. Each hole carries its own accretion disk.
 const kThreeBodyTailRadii = 60.0;
 
-// Torn-off gas (three-body.js): a density grid over a box around the holes, and a coarse grid marking
-// where there is any, so rays take long steps through empty space and short ones through gas. The grid
-// is coarse (a cell is about a third of a scene unit); particles are drawn as streaks along their paths.
-const kGasEmission = 1.6;
-const kGasAbsorption = 0.2;
-fn gasGridCoord(pos: vec3f) -> vec3f {
-  return pos / u.gasHalf.xyz * 0.5 + 0.5;
-}
+// Each three-body disk's outer radius, in its hole's radii (three-body.js DISK_OUTER_RADII).
+const kThreeBodyDiskOuter = 6.5;
 
-fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
+// The disks' light and photon-ring glow (already tone mapped), and where the ray finally heads; the photo
+// behind is added by the caller, which can measure the ray's spread across pixels.
+struct ThreeBodyTrace {
+  color: vec3f,
+  direction: vec3f,
+  captured: bool,
+};
+
+fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
   var bodies = array<vec4f, 3>(u.bodyA, u.bodyB, u.bodyC);
   var pos = startPos;
   var direction = normalize(startDir);
@@ -504,18 +514,12 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   disk.alpha = 1.0;
   // Closest approach in units of the nearest hole's own Schwarzschild radius, for the photon-ring glow.
   var closest = 1000.0;
-  var outers = array<f32, 3>(u.diskOuters.x, u.diskOuters.y, u.diskOuters.z);
-  var gains = array<f32, 3>(u.diskGains.x, u.diskGains.y, u.diskGains.z);
   var tides = array<f32, 3>(u.diskTides.x, u.diskTides.y, u.diskTides.z);
   var tideAngles = array<f32, 3>(u.diskTideAngles.x, u.diskTideAngles.y, u.diskTideAngles.z);
-  // A disk keeps the single-hole disk's proportions as it shrinks: a small disk at full thickness is a
-  // fat, lumpy ring.
-  var heights: array<f32, 3>;
-  for (var b = 0; b < 3; b++) {
-    heights[b] = u.diskHeight * clamp(outers[b] / max(u.diskOuterRadius, 1.0), 0.4, 1.0);
-  }
+  // The smaller three-body disks keep the single disk's proportions (a small disk at full thickness is a
+  // fat, lumpy ring).
+  let diskHalfHeight = u.diskHeight * clamp(kThreeBodyDiskOuter / max(u.diskOuterRadius, 1.0), 0.4, 1.0);
   let slabHalfHeight = u.diskHeight * 1.8;
-  let gasOn = u.gasHalf.w > 0.5;
   for (var i = 0; i < kMaxTraceSteps; i++) {
     var nearest = 1e6;
     var nearestRadii = 1e6;
@@ -532,23 +536,13 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       if (distance < mass) {
         captured = true;
       }
-      if (distance < outers[b] * 1.25 * mass) {
+      if (distance < kThreeBodyDiskOuter * 1.25 * mass) {
         let localPos = threeBodyLocal(pos, bodies[b], b);
-        let toDisk = max(abs(localPos.y) - slabHalfHeight, length(localPos.xz) - outers[b] * 1.1);
+        let toDisk = max(abs(localPos.y) - slabHalfHeight, length(localPos.xz) - kThreeBodyDiskOuter * 1.1);
         stepLimit = min(stepLimit, max(0.3, toDisk * 0.8) * mass);
         sampleDisk[b] = toDisk < 0.5;
       }
       leaving = leaving && dot(relative, direction) > 0.0;
-    }
-    var inGas = false;
-    if (gasOn) {
-      let g = gasGridCoord(pos);
-      if (all(g > vec3f(0.0)) && all(g < vec3f(1.0)) && textureSampleLevel(gasCoarse, clampSampler, g, 0.0).r > 0.0) {
-        // Gas nearby: steps of most of a cell.
-        inGas = true;
-        let cell = u.gasHalf.xyz * 2.0 / vec3f(textureDimensions(gasFine));
-        stepLimit = min(stepLimit, min(cell.x, min(cell.y, cell.z)) * 0.8);
-      }
     }
     if (captured || disk.alpha < 0.02) {
       break;
@@ -588,23 +582,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
       let localStart = threeBodyLocal(previousPos, bodies[b], b);
       let localEnd = threeBodyLocal(pos, bodies[b], b);
       let localView = normalize(threeBodyLocal(bodies[b].xyz - direction, bodies[b], b));
-      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, outers[b], heights[b], stepLength / mass);
+      let seg = closestDiskSegmentSampleLocal(localStart, localEnd, kThreeBodyDiskOuter, diskHalfHeight, stepLength / mass);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, localView, disk, outers[b], gains[b], heights[b], tides[b], tideAngles[b]);
-      }
-    }
-    if (inGas) {
-      let middle = (previousPos + pos) * 0.5;
-      // The grid stores sqrt(density / 8) (three-body.js GAS_GRID_RANGE).
-      let stored = textureSampleLevel(gasFine, clampSampler, gasGridCoord(middle), 0.0).r;
-      var density = stored * stored * 8.0;
-      if (density > 0.002) {
-        // A little uneven, never torn into holes (that read as sponge): the structure is the streaks.
-        density *= 0.75 + 0.25 * snoise(middle * 2.0 + vec3f(0.0, 0.0, u.time * 0.15));
-        let amount = density * length(pos - previousPos);
-        let gasColor = textureSampleLevel(colorMap, clampSampler, vec2f(0.55, 0.5), 0.0).rgb;
-        disk.color += gasColor * amount * kGasEmission * disk.alpha;
-        disk.alpha *= exp(-amount * kGasAbsorption);
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, 1.0, diskHalfHeight, tides[b], tideAngles[b]);
       }
     }
   }
@@ -613,9 +593,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> vec3f {
   let glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
   let emissive = webToneMap(disk.color);
   if (captured) {
-    return clamp(emissive + glow * smoothstep(1.08, 1.48, closest), vec3f(0.0), vec3f(1.0));
+    return ThreeBodyTrace(emissive + glow * smoothstep(1.08, 1.48, closest), direction, true);
   }
-  return clamp(photoBackgroundDisplay(direction) + emissive + glow, vec3f(0.0), vec3f(1.0));
+  return ThreeBodyTrace(emissive + glow, direction, false);
 }
 
 @fragment
@@ -626,7 +606,13 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   let screenRadius = length(uv);
   let rayDir = normalize(u.forward + u.right * (-uv.x * u.fovScale) + u.up * (uv.y * u.fovScale));
   if (u.threeBody > 0.5) {
-    return vec4f(threeBodyColor(u.cameraPos, rayDir), 1.0);
+    let trace = threeBodyColor(u.cameraPos, rayDir);
+    // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
+    let screenUV = photoScreenUV(trace.direction);
+    let dx = dpdx(screenUV);
+    let dy = dpdy(screenUV);
+    let background = select(photoFootprintDisplay(screenUV, dx, dy), vec3f(0.0), trace.captured);
+    return vec4f(clamp(background + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
   }
   let traceStepsU = i32(u.traceSteps);
 
