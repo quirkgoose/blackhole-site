@@ -326,9 +326,12 @@ function buildScene(dt) {
   }
   state.cameraRoll *= Math.exp(-Math.max(dt, 0) / 0.5);
   const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
-  // Several holes in the 360-degree view: they stay framed as in the fixed view, and the sky behind turns
-  // with the view instead (the holes' box turns with the camera).
-  if (multiHole()) return buildThreeBodyScene(dt, camera);
+  // Several holes in the 360-degree view: the camera circles them (in their cube, three-body.js fitFrame)
+  // as it circles the one hole, so they are seen from every side with the sky behind.
+  if (multiHole()) {
+    const orbit = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, THREE_BODY_ORBIT_DISTANCE), state.cameraRoll);
+    return buildThreeBodyScene(dt, orbit);
+  }
   camera.frameOffset = hoverActive ? (state.hoverFrameAnchor ? [...state.hoverFrameAnchor] : orbitFrameOffset) : easedManualFrameOffset(dt);
   return camera;
 }
@@ -342,6 +345,9 @@ const multiHole = () => settings.holeCount > 1;
 const photoLayoutWanted = () => settings.view === 'fixed';
 const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
+// The 360-degree view's camera circles the holes' cube from farther back, so the cube's near face still
+// fits on screen (three-body.js CUBE_FILL).
+const THREE_BODY_ORBIT_DISTANCE = CAMERA_DISTANCE * 3;
 // Zoom changes the field of view only, relative to the default zoom (field of view 1 there).
 function threeBodyFovScale() {
   const zoomOut = Math.max(settings.cameraZoom - 1, 0);
@@ -349,23 +355,29 @@ function threeBodyFovScale() {
   const factor = clamp(1 + zoomOut * 0.62 - zoomIn * 0.46, 0.56, 2.26);
   return (CAMERA_FOV_SCALE * factor) / (1 + (DEFAULT_CAMERA_ZOOM - 1) * 0.62);
 }
-// Grabbing a hole. The shader's camera: at (0, 0, distance) looking down -z, rayDir = forward - right *
-// x * fov + up * y * fov (x and y centred, x times aspect). On screen world +x is on the left, and world
-// +y toward the bottom: the composite pass shows the scene texture flipped vertically.
+// Grabbing a hole. The shader's camera (buildThreeBodyScene): rayDir = forward - right * x * fov + up * y *
+// fov (x and y centred, x times aspect). On screen the camera's right is on the left, and its up toward
+// the bottom: the composite pass shows the scene texture flipped vertically.
 function threeBodyScreenPoint(position) {
   const rect = canvas.getBoundingClientRect();
-  const depth = THREE_BODY_CAMERA_DISTANCE - position[2];
+  const camera = state.threeBodyCamera || { cameraPosition: [0, 0, THREE_BODY_CAMERA_DISTANCE], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
+  const d = [0, 1, 2].map((k) => position[k] - camera.cameraPosition[k]);
+  const depth = Math.max(dot3(d, camera.forward), 1e-3);
   const fov = threeBodyFovScale();
   const aspect = rect.width / Math.max(rect.height, 1);
-  const x = -position[0] / depth / fov;
-  const y = position[1] / depth / fov;
-  return { x: rect.left + (x / aspect + 0.5) * rect.width, y: rect.top + (0.5 + y) * rect.height, depth, fov, rect };
+  const x = -dot3(d, camera.right) / depth / fov;
+  const y = dot3(d, camera.up) / depth / fov;
+  return { x: rect.left + (x / aspect + 0.5) * rect.width, y: rect.top + (0.5 + y) * rect.height, depth, fov, rect, camera };
+}
+function dot3(a, b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 // The hole under the pointer (within a generous radius around its shadow), or -1.
 function threeBodyHoleAt(clientX, clientY) {
   let best = -1;
   let bestDistance = Infinity;
   threeBody.sceneBodies().forEach((body, i) => {
+    if (!(body[3] > 0)) return;
     const point = threeBodyScreenPoint(body);
     const shadow = ((2.6 * body[3]) / point.depth / point.fov) * point.rect.height;
     const distance = Math.hypot(clientX - point.x, clientY - point.y);
@@ -379,11 +391,13 @@ function threeBodyHoleAt(clientX, clientY) {
 // The scene point under the pointer at hole `index`'s depth.
 function threeBodyPointerTarget(index, clientX, clientY) {
   const body = threeBody.sceneBodies()[index];
-  const { depth, fov, rect } = threeBodyScreenPoint(body);
+  const { depth, fov, rect, camera } = threeBodyScreenPoint(body);
   const aspect = rect.width / Math.max(rect.height, 1);
   const x = ((clientX - rect.left) / rect.width - 0.5) * aspect;
   const y = (clientY - rect.top) / rect.height - 0.5;
-  return [-x * fov * depth, y * fov * depth, body[2]];
+  return [0, 1, 2].map(
+    (k) => camera.cameraPosition[k] + depth * (camera.forward[k] - camera.right[k] * x * fov + camera.up[k] * y * fov)
+  );
 }
 
 // Fills a texture's mip levels from its first, each by drawing the one above at half size (linear filter).
@@ -435,27 +449,29 @@ function generateMipmaps(texture) {
 // Simulation time units per real second.
 const THREE_BODY_TIME_SCALE = 0.3;
 
-// `sky`, in the 360-degree view: the camera whose axes the sky is seen along (shaders.js turns each ray
-// from the holes' box into it).
-function buildThreeBodyScene(dt, sky = null) {
-  const distance = THREE_BODY_CAMERA_DISTANCE;
+// `orbit`, in the 360-degree view: the camera circling the holes (the fixed view looks down -z from
+// (0, 0, THREE_BODY_CAMERA_DISTANCE)).
+function buildThreeBodyScene(dt, orbit = null) {
+  const distance = orbit ? THREE_BODY_ORBIT_DISTANCE : THREE_BODY_CAMERA_DISTANCE;
   const fovScale = threeBodyFovScale();
-  threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale);
+  threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale, !!orbit);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
   threeBody.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE);
   if (settings.gas) gas.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE, threeBody.gasSources());
   gravitySound.update(threeBody.gravitySignal(), THREE_BODY_TIME_SCALE);
+  const camera = orbit || { cameraPosition: [0, 0, distance], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
+  state.threeBodyCamera = { ...camera, fovScale };
   return {
-    cameraPosition: [0, 0, distance],
-    forward: [0, 0, -1],
-    right: [1, 0, 0],
-    up: [0, 1, 0],
-    sky: sky ? { forward: sky.forward, right: sky.right, up: sky.up } : null,
+    cameraPosition: camera.cameraPosition,
+    forward: camera.forward,
+    right: camera.right,
+    up: camera.up,
     frameOffset: [0, 0],
     fovScale,
     bodies: threeBody.sceneBodies(),
     disks: threeBody.disks(),
-    mergerWave: mergerWave(threeBody.latestMerger(), distance, fovScale),
+    // The ripple runs across the flat photo, seen from the front.
+    mergerWave: orbit ? [0, 0, 0, 0] : mergerWave(threeBody.latestMerger(), distance, fovScale),
   };
 }
 
@@ -780,7 +796,7 @@ async function initGPU() {
   });
 
   createGasPipeline();
-  sceneUniformBuffer = device.createBuffer({ size: 368, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
@@ -824,7 +840,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(92);
+const uniformData = new Float32Array(80);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -867,12 +883,7 @@ function writeSceneUniforms(size, scene) {
     u.set([...scene.disks.diskFlareRadius, 0], 72);
   }
   u.set(scene.mergerWave || [0, 0, 0, 0], 76);
-  // Several holes in the 360-degree view: the sky camera's axes (the holes are traced in their own fixed
-  // frame, and each escaping ray is turned into the sky by these).
-  const sky = scene.sky || { forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
-  u.set(sky.forward, 80);
-  u.set(sky.right, 84);
-  u.set(sky.up, 88);
+
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
 
@@ -1080,56 +1091,84 @@ function encodeComposite(encoder, previous, current, blend, useInterpolation) {
   pass.end();
 }
 
-// Torn gas (gas.js): each particle a soft dot a few pixels across, added on top of the finished frame.
-// Same camera as the three-body scene (see threeBodyScreenPoint). Gas behind a hole is lensed as a point
+// Torn gas (gas.js): each particle a soft dot a few pixels across, added on top of the finished frame,
+// seen from the three-body scene's camera (buildThreeBodyScene). Gas behind a hole is lensed as a point
 // lens would show it: seen at the primary image, theta = beta (1 + sqrt(1 + 4 thetaE^2 / beta^2)) / 2 for
 // angular offset beta from the hole and Einstein radius thetaE^2 = 2 rs D_ls / (D_l D_s) (rs the hole's
 // Schwarzschild radius, D_l, D_s the hole's and the gas's depth, D_ls the gap), and brightened by that
 // image's magnification (u^2 + 2) / (u sqrt(u^2 + 4)) / 2 + 1/2, u = beta / thetaE (capped). The fainter
-// second image inside the ring is left out, and gas that lands on a shadow is hidden.
+// second image inside the ring is left out, gas that lands on a shadow is hidden, and gas whose line of
+// sight crosses a disk (unbent, the disk's plane and radius as the shader's) is dimmed by the disk's gas,
+// most near the hole, where the disk is thickest.
 const GAS_DOT_PIXELS = 3.2;
+const GAS_GLOW = 0.3;
 function createGasPipeline() {
   const module = device.createShaderModule({
     code: `
-      struct GasUniforms { holes: array<vec4f, 3>, view: vec4f, dot: vec4f };
+      struct GasUniforms {
+        holes: array<vec4f, 3>, axes: array<vec4f, 3>,
+        camera: vec4f, forward: vec4f, right: vec4f, up: vec4f, dot: vec4f,
+      };
       @group(0) @binding(0) var<uniform> g: GasUniforms;
       @group(0) @binding(1) var<storage, read> particles: array<vec4f>;
       struct V { @builtin(position) position: vec4f, @location(0) corner: vec2f, @location(1) brightness: f32 };
+      // Tangent of the angle off the view axis, across (the camera's right) and up, and the depth.
+      fn view(p: vec3f) -> vec3f {
+        let d = p - g.camera.xyz;
+        let depth = dot(d, g.forward.xyz);
+        return vec3f(vec2f(dot(d, g.right.xyz), dot(d, g.up.xyz)) / max(depth, 1e-3), depth);
+      }
       @vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
         var corners = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1), vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1));
         let particle = particles[ii];
         var out: V;
         out.corner = corners[vi];
         out.brightness = particle.w;
-        let depth = g.view.z - particle.z;
+        let seen = view(particle.xyz);
+        let depth = seen.z;
         if (depth < 0.5) {
           out.position = vec4f(2.0, 2.0, 0.0, 1.0);
           return out;
         }
-        // Angular position (tangent of the angle from the view axis).
-        var angle = particle.xy / depth;
+        var angle = seen.xy;
+        let sight = particle.xyz - g.camera.xyz;
         for (var h = 0; h < 3; h++) {
           let hole = g.holes[h];
-          let holeDepth = g.view.z - hole.z;
-          if (hole.w <= 0.0 || holeDepth < 0.5 || holeDepth >= depth) { continue; }
-          let beta = angle - hole.xy / holeDepth;
+          if (hole.w <= 0.0) { continue; }
+          // A disk between the camera and the gas.
+          let axis = g.axes[h].xyz;
+          let across = dot(sight, axis);
+          if (abs(across) > 1e-5) {
+            let t = dot(hole.xyz - g.camera.xyz, axis) / across;
+            if (t > 0.0 && t < 1.0) {
+              let r = length(g.camera.xyz + sight * t - hole.xyz) / hole.w;
+              if (r < 6.5) { out.brightness *= 1.0 - 0.85 * (1.0 - smoothstep(2.0, 6.5, r)); }
+            }
+          }
+          let holeView = view(hole.xyz);
+          let holeDepth = holeView.z;
+          if (holeDepth < 0.5 || holeDepth >= depth) { continue; }
+          let beta = angle - holeView.xy;
           let betaLength = max(length(beta), 1e-6);
           let einstein2 = 2.0 * hole.w * (depth - holeDepth) / (holeDepth * depth);
           let theta = betaLength * (1.0 + sqrt(1.0 + 4.0 * einstein2 / (betaLength * betaLength))) * 0.5;
-          angle = hole.xy / holeDepth + beta / betaLength * theta;
+          angle = holeView.xy + beta / betaLength * theta;
           let u2 = betaLength * betaLength / max(einstein2, 1e-12);
           let magnification = (u2 + 2.0) / (sqrt(u2) * sqrt(u2 + 4.0)) * 0.5 + 0.5;
           out.brightness *= min(magnification, 4.0);
           if (theta < 2.6 * hole.w / holeDepth) { out.brightness = 0.0; }
         }
-        // Gas in front of a hole but on its shadow stays visible; gas behind it is the lensed image above.
-        let screen = vec2f(-2.0 * angle.x / (g.view.y * g.view.x), -2.0 * angle.y / g.view.y);
+        // As the scene shader's rays: right on screen is the camera's -right, and the composite pass shows
+        // the scene upside down, so up is toward the bottom.
+        let fov = g.camera.w;
+        let aspect = g.forward.w;
+        let screen = vec2f(-2.0 * angle.x / (fov * aspect), -2.0 * angle.y / fov);
         out.position = vec4f(screen + out.corner * g.dot.xy, 0.0, 1.0);
         return out;
       }
       @fragment fn fs(in: V) -> @location(0) vec4f {
-        let glow = exp(-dot(in.corner, in.corner) * 2.5) * in.brightness;
-        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * 0.5, 0.0);
+        let glow = exp(-dot(in.corner, in.corner) * 3.0) * in.brightness;
+        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * ${GAS_GLOW}, 0.0);
       }
     `,
   });
@@ -1146,7 +1185,7 @@ function createGasPipeline() {
     },
     primitive: { topology: 'triangle-list' },
   });
-  gasUniformBuffer = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  gasUniformBuffer = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   gasParticleBuffer = device.createBuffer({ size: MAX_GAS_PARTICLES * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   gasBindGroup = device.createBindGroup({
     layout: gasPipeline.getBindGroupLayout(0),
@@ -1163,10 +1202,16 @@ function encodeGas(encoder) {
   const list = gas.drawList(sources);
   if (list.count === 0) return;
   device.queue.writeBuffer(gasParticleBuffer, 0, list.data, 0, list.count * 4);
-  const uniforms = new Float32Array(20);
+  const camera = state.threeBodyCamera;
+  if (!camera) return;
+  const uniforms = new Float32Array(44);
   threeBody.sceneBodies().forEach((body, i) => uniforms.set(body, i * 4));
-  uniforms.set([drawableWidth / Math.max(drawableHeight, 1), threeBodyFovScale(), THREE_BODY_CAMERA_DISTANCE, 0], 12);
-  uniforms.set([(2 * GAS_DOT_PIXELS) / Math.max(drawableWidth, 1), (2 * GAS_DOT_PIXELS) / Math.max(drawableHeight, 1), 0, 0], 16);
+  threeBody.diskAxes().forEach((axis, i) => uniforms.set(axis, 12 + i * 4));
+  uniforms.set([...camera.cameraPosition, camera.fovScale], 24);
+  uniforms.set([...camera.forward, drawableWidth / Math.max(drawableHeight, 1)], 28);
+  uniforms.set(camera.right, 32);
+  uniforms.set(camera.up, 36);
+  uniforms.set([(2 * GAS_DOT_PIXELS) / Math.max(drawableWidth, 1), (2 * GAS_DOT_PIXELS) / Math.max(drawableHeight, 1), 0, 0], 40);
   device.queue.writeBuffer(gasUniformBuffer, 0, uniforms);
   const pass = encoder.beginRenderPass({
     colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'load', storeOp: 'store' }],

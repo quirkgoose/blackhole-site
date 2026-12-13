@@ -32,6 +32,9 @@ const SOFTENING = 1.2;
 // The box's depth in simulation units: how far behind the middle and toward the camera the walls stand.
 const Z_BACK = 10;
 const Z_FRONT = 5;
+// The 360-degree view's cube, as a share of the frame's half height at the middle (main.js puts the camera
+// far enough back that its nearest face still fits on screen).
+const CUBE_FILL = 0.75;
 const WALL_MARGIN = 0.9;
 const WALL_STRENGTH = 40;
 const MAX_STEP = 0.004;
@@ -183,6 +186,12 @@ export function createThreeBody(random = Math.random, count = 3) {
   // camera's distance from the middle (the sides close in toward it).
   const wall = [3.4, 2.1];
   let cameraDepth = 30 / SCENE_SCALE;
+  // The box's depth behind and in front of the middle; in the 360-degree view (fitFrame's cube) a cube
+  // seen from any side, its walls not leaning with the view (perspective 0).
+  let zBack = Z_BACK;
+  let zFront = Z_FRONT;
+  let perspectiveGain = 1;
+  const lean = (z) => Math.max(0.2, 1 - (perspectiveGain * z) / cameraDepth);
   // The hole being dragged, if any: { index, target } with the target in simulation units.
   let grab = null;
   const orientations = startOrientations();
@@ -236,14 +245,14 @@ export function createThreeBody(random = Math.random, count = 3) {
     for (let i = 0; i < 3; i++) {
       if (!m[i]) continue;
       // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
-      const perspective = Math.max(0.2, (cameraDepth - p[i][2]) / cameraDepth);
+      const perspective = lean(p[i][2]);
       for (let k = 0; k < 2; k++) {
         const over = Math.abs(p[i][k]) - (wall[k] - WALL_MARGIN) * perspective;
         if (over > 0) a[i][k] -= Math.sign(p[i][k]) * WALL_STRENGTH * over * over;
       }
-      const front = p[i][2] - (Z_FRONT - WALL_MARGIN);
+      const front = p[i][2] - (zFront - WALL_MARGIN);
       if (front > 0) a[i][2] -= WALL_STRENGTH * front * front;
-      const back = -(Z_BACK - WALL_MARGIN) - p[i][2];
+      const back = -(zBack - WALL_MARGIN) - p[i][2];
       if (back > 0) a[i][2] += WALL_STRENGTH * back * back;
     }
     for (let i = 0; i < 3; i++) {
@@ -307,8 +316,8 @@ export function createThreeBody(random = Math.random, count = 3) {
     let bestGap = -1;
     for (let tries = 0; tries < 16; tries++) {
       const angle = random() * 2 * Math.PI;
-      const depth = -0.6 * Z_BACK + random() * 0.6 * (Z_BACK + Z_FRONT);
-      const perspective = (cameraDepth - depth) / cameraDepth;
+      const depth = -0.6 * zBack + random() * 0.6 * (zBack + zFront);
+      const perspective = lean(depth);
       const candidate = [
         Math.cos(angle) * (wall[0] - WALL_MARGIN) * 0.85 * perspective,
         Math.sin(angle) * (wall[1] - WALL_MARGIN) * 0.85 * perspective,
@@ -378,11 +387,25 @@ export function createThreeBody(random = Math.random, count = 3) {
     // WALL_MARGIN further in, so a hole reaches the corners, and one nearer the camera, which looks
     // bigger and farther out, now and then pokes a little past the edge before it turns.
     // Distance in scene units.
-    fitFrame(aspect, cameraDistance, fovScale) {
+    // cube: the 360-degree view, where the camera circles the middle: a cube CUBE_FILL of the frame's
+    // height across, which stays in view from any side.
+    fitFrame(aspect, cameraDistance, fovScale, cube = false) {
       const halfHeight = (0.5 * fovScale * cameraDistance) / SCENE_SCALE;
+      cameraDepth = cameraDistance / SCENE_SCALE;
+      if (cube) {
+        const half = halfHeight * CUBE_FILL;
+        wall[0] = half;
+        wall[1] = half;
+        zBack = half;
+        zFront = half;
+        perspectiveGain = 0;
+        return;
+      }
       wall[0] = halfHeight * Math.max(aspect, 0.3) - 0.2;
       wall[1] = halfHeight - 0.2;
-      cameraDepth = cameraDistance / SCENE_SCALE;
+      zBack = Z_BACK;
+      zFront = Z_FRONT;
+      perspectiveGain = 1;
     },
     // Advances by `duration` simulation time units (velocity Verlet in small steps).
     advance(duration) {

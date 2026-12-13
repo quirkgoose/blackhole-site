@@ -58,11 +58,6 @@ struct Uniforms {
   // A merger's gravitational wave crossing the photo (main.js): centre (photo screen position, as
   // photoScreenUV has it), the wavefront's radius in screen heights, and strength (0: none).
   mergerWave: vec4f,
-  // Several holes in the 360-degree view: the axes the sky is seen along (the holes' frame has the
-  // camera looking down -z, right +x, up +y).
-  skyForward: vec4f,
-  skyRight: vec4f,
-  skyUp: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -672,10 +667,8 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   if (u.threeBody > 0.5) {
     let trace = threeBodyColor(u.cameraPos, rayDir);
     if (u.photoMode < 0.5) {
-      // 360-degree view: the escaping ray turned from the holes' frame into the sky's.
-      let d = trace.direction;
-      let skyDir = d.x * u.skyRight.xyz + d.y * u.skyUp.xyz - d.z * u.skyForward.xyz;
-      let sky = select(singleBackgroundDisplay(skyDir), vec3f(0.0), trace.captured);
+      // 360-degree view: the camera circles the holes, and the bent ray finds the sky where it heads.
+      let sky = select(singleBackgroundDisplay(trace.direction), vec3f(0.0), trace.captured);
       return vec4f(clamp(sky + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
     }
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
