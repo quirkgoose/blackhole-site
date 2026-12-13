@@ -5,7 +5,7 @@
 import { sceneShader, compositeShader } from './shaders.js';
 import { backgroundCatalog, backgroundTelescopes } from './catalog.js';
 import { languages, setLanguage, t, translatePage } from './i18n.js';
-import { createThreeBody, SCENE_SCALE } from './three-body.js';
+import { createThreeBody, SCENE_SCALE, DISK_OUTER_RADII } from './three-body.js';
 import { createGravitySound } from './gravity-sound.js';
 import { createGas, MAX_GAS_PARTICLES } from './gas.js';
 
@@ -348,6 +348,7 @@ const multiHole = () => settings.holeCount > 1;
 const photoLayoutWanted = () => settings.view === 'fixed';
 const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
+const FIXED_VIEW_HOLE_SIZE = 0.5;
 // The 360-degree view's camera circles the holes' cube from farther back, so the cube's near face still
 // fits on screen (three-body.js CUBE_FILL).
 const THREE_BODY_ORBIT_DISTANCE = CAMERA_DISTANCE * 3;
@@ -366,7 +367,7 @@ function threeBodyScreenPoint(position) {
   const camera = state.threeBodyCamera || { cameraPosition: [0, 0, THREE_BODY_CAMERA_DISTANCE], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
   const d = [0, 1, 2].map((k) => position[k] - camera.cameraPosition[k]);
   const depth = Math.max(dot3(d, camera.forward), 1e-3);
-  const fov = threeBodyFovScale();
+  const fov = camera.fovScale || threeBodyFovScale();
   const aspect = rect.width / Math.max(rect.height, 1);
   const x = -dot3(d, camera.right) / depth / fov;
   const y = dot3(d, camera.up) / depth / fov;
@@ -457,25 +458,54 @@ const THREE_BODY_TIME_SCALE = 0.3;
 function buildThreeBodyScene(dt, orbit = null) {
   const distance = orbit ? THREE_BODY_ORBIT_DISTANCE : THREE_BODY_CAMERA_DISTANCE;
   const fovScale = threeBodyFovScale();
+  // The fixed view draws the holes at half size (more room round them over the photo).
+  threeBody.setSizeScale(orbit ? 1 : FIXED_VIEW_HOLE_SIZE);
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale, !!orbit);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
   threeBody.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE);
   if (settings.gas) gas.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE, threeBody.gasSources());
   gravitySound.update(threeBody.gravitySignal(), THREE_BODY_TIME_SCALE);
   const camera = orbit || { cameraPosition: [0, 0, distance], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
-  state.threeBodyCamera = { ...camera, fovScale };
+  const viewFov = orbit ? orbitFovToFit(camera, fovScale, dt) : fovScale;
+  state.threeBodyCamera = { ...camera, fovScale: viewFov };
   return {
     cameraPosition: camera.cameraPosition,
     forward: camera.forward,
     right: camera.right,
     up: camera.up,
     frameOffset: [0, 0],
-    fovScale,
+    fovScale: viewFov,
     bodies: threeBody.sceneBodies(),
     disks: threeBody.disks(),
     // The ripple runs across the flat photo, seen from the front.
     mergerWave: orbit ? [0, 0, 0, 0] : mergerWave(threeBody.latestMerger(), distance, fovScale),
   };
+}
+
+// The 360-degree view zooms out as far as it takes to keep every hole and its disk on screen (with a
+// margin), and back in to the chosen zoom when they gather: quickly out, slowly in, so a hole heading for
+// the edge stays in and the view does not pump. The walls stay fitted to the chosen zoom.
+const ORBIT_FIT_MARGIN = 0.86;
+function orbitFovToFit(camera, baseFov, dt) {
+  const aspect = drawableWidth / Math.max(drawableHeight, 1);
+  let needed = baseFov;
+  for (const body of threeBody.sceneBodies()) {
+    if (!(body[3] > 0)) continue;
+    const d = [0, 1, 2].map((k) => body[k] - camera.cameraPosition[k]);
+    const depth = dot3(d, camera.forward);
+    if (depth < 1) continue;
+    const reach = DISK_OUTER_RADII * body[3] * 1.15;
+    needed = Math.max(
+      needed,
+      (2 * (Math.abs(dot3(d, camera.up)) + reach)) / (depth * ORBIT_FIT_MARGIN),
+      (2 * (Math.abs(dot3(d, camera.right)) + reach)) / (depth * ORBIT_FIT_MARGIN * aspect)
+    );
+  }
+  needed = Math.min(needed, baseFov * 3);
+  const current = state.orbitFov || needed;
+  const rate = needed > current ? 4 : 0.6;
+  state.orbitFov = current + (needed - current) * (1 - Math.exp(-Math.max(dt, 0) * rate));
+  return state.orbitFov;
 }
 
 // The latest merger's gravitational wave for the shader (shaders.js mergerRipple): where it started on the
@@ -880,7 +910,8 @@ function writeSceneUniforms(size, scene) {
   if (scene.bodies) scene.bodies.forEach((body, i) => u.set(body, 36 + i * 4));
   if (scene.disks) {
     u.set([...scene.disks.diskTide, 0], 48);
-    u.set([...scene.disks.diskTideAngle, 0], 52);
+    // .w: the holes' drawn size (three-body.js setSizeScale), for the disks' orbital speed.
+    u.set([...scene.disks.diskTideAngle, threeBody.sizeScale], 52);
     scene.disks.diskOrientations.forEach((q, i) => u.set(q, 56 + i * 4));
     u.set([...scene.disks.diskFlare, 0], 68);
     u.set([...scene.disks.diskFlareRadius, 0], 72);

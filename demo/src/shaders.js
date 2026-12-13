@@ -321,8 +321,9 @@ fn diskNoise(coord: vec3f, drift: f32) -> f32 {
 // Three-body disks turn as their gas orbits (gas.js has the same law): at rho of the hole's radii the
 // angular speed is the Paczynski-Wiita one, omega = sqrt(m / r) / (r - rs), which is Kepler's far out and
 // faster close in, as near a real hole. In the hole's radii and seconds that is kepler / (sqrt(rho)
-// (rho - 1)), kepler = kKeplerRate / (the hole's lensing mass): rs = 0.43 m / SCENE_SCALE simulation units,
-// G = 1, and THREE_BODY_TIME_SCALE simulation units a second (three-body.js, main.js).
+// (rho - 1)), kepler = kKeplerRate / (w sqrt(s)), w the hole's lensing mass and s its drawn size (at s,
+// rs = 0.43 m s / SCENE_SCALE simulation units), G = 1, and THREE_BODY_TIME_SCALE simulation units a
+// second (three-body.js, main.js).
 const kKeplerRate = 3.94;
 // The inner disk turns many times faster than the outer, so a pattern carried round with it would be wound
 // into ever finer rings. It is carried for kKeplerFlowPeriod seconds at most: two copies half a period
@@ -576,6 +577,8 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 // distance to its disk slab limits the step, and past 60 radii from every hole (and leaving them) the
 // rest of the bending is added in closed form. Each hole carries its own accretion disk.
 const kThreeBodyTailRadii = 60.0;
+// Where a three-body ray counts as fallen in, in the hole's radii (a little inside the photon sphere).
+const kPhotonCapture = 1.45;
 
 // Each three-body disk's outer radius, in its hole's radii (three-body.js DISK_OUTER_RADII).
 const kThreeBodyDiskOuter = 6.5;
@@ -622,7 +625,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       nearest = min(nearest, distance);
       nearestRadii = min(nearestRadii, distance / mass);
       closest = min(closest, distance / mass);
-      if (distance < mass) {
+      // Inside the photon sphere (1.5 radii) light can only fall in; a ray the steps carry back out from
+      // there lands anywhere on the photo, a speckled ring round the shadow. So it counts as captured.
+      if (distance < kPhotonCapture * mass) {
         captured = true;
       }
       if (distance < kThreeBodyDiskOuter * 1.25 * mass) {
@@ -680,7 +685,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
         // A merger's shock ring: the gas brightens where the ring passes, and a little everywhere.
         let ring = (length(seg.pos.xz) - flareRadii[b]) / 0.9;
         let gain = 1.0 + flares[b] * (0.35 + 2.5 * exp(-ring * ring));
-        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b], kKeplerRate / max(bodies[b].w, 0.05));
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b], kKeplerRate / (max(bodies[b].w, 0.05) * sqrt(max(u.diskTideAngles.w, 0.1))));
       }
     }
   }
@@ -710,15 +715,20 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
     }
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
     let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope));
-    // A ray that wound round a hole near its photon sphere (closest approach under about 2 radii) lands on
-    // the photo almost at random from one pixel to the next: a speckled ring of odd colours between the
-    // shadow and the disk. What such a pixel sees is a tiny, squeezed copy of the whole sky, so the photo is
-    // read blurred there, toward its average.
-    let winding = 1.0 - smoothstep(1.45, 2.3, trace.closest);
-    let blur = 1.0 + 60.0 * winding * winding;
-    let dx = dpdx(screenUV) * blur;
-    let dy = dpdy(screenUV) * blur;
-    let background = select(photoFootprintDisplay(screenUV, dx, dy), vec3f(0.0), trace.captured);
+    // A ray that wound round a hole close to its photon sphere (closest approach under about 2.4 radii)
+    // sees the whole sky squeezed into a sliver far finer than a pixel; the steps cannot follow that, and
+    // neighbouring pixels land on unrelated parts of the photo (a mottled ring round the shadow). What the
+    // pixel really sees is about the photo's average colour, so it fades to that (the coarsest mip level).
+    // A ray bent far round (past about 45 degrees) has no place on a flat photo behind the holes: it lands
+    // on a mirrored copy far off the screen, and its neighbours on other copies, a mosaic ring round each
+    // shadow. It fades to the average too.
+    let bend = acos(clamp(dot(normalize(trace.direction), rayDir), -1.0, 1.0));
+    let winding = max(1.0 - smoothstep(1.6, 2.4, trace.closest), smoothstep(0.55, 1.3, bend));
+    let dx = dpdx(screenUV);
+    let dy = dpdy(screenUV);
+    let sharp = photoFootprintDisplay(screenUV, dx, dy);
+    let average = photoFootprintDisplay(vec2f(0.5), vec2f(4.0), vec2f(4.0));
+    let background = select(mix(sharp, average, winding), vec3f(0.0), trace.captured);
     return vec4f(clamp(background + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
   }
   let traceStepsU = i32(u.traceSteps);

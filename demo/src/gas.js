@@ -45,9 +45,9 @@ const ESCAPE = 14;
 const LENSING_PER_MASS = 0.43;
 
 // Each hole's disk radius in simulation units.
-const diskRadius = (mass) => (DISK_OUTER_RADII * LENSING_PER_MASS * mass) / SCENE_SCALE;
+const diskRadius = (mass, size = 1) => (DISK_OUTER_RADII * LENSING_PER_MASS * mass * size) / SCENE_SCALE;
 // A hole's Schwarzschild radius (its shadow's scale) in simulation units.
-const schwarzschildOf = (mass) => (LENSING_PER_MASS * mass) / SCENE_SCALE;
+const schwarzschildOf = (mass, size = 1) => (LENSING_PER_MASS * mass * size) / SCENE_SCALE;
 
 export function createGas(random = Math.random) {
   const position = new Float32Array(MAX_GAS_PARTICLES * 3);
@@ -62,6 +62,8 @@ export function createGas(random = Math.random) {
   let count = 0;
   const onRim = [0, 0, 0];
   const lastBorn = [null, null, null];
+  // Each disk's orientation last time, to turn its gas with it.
+  const lastOrientation = [null, null, null];
   // For drawing: x, y, z in scene units and brightness, per particle.
   const drawData = new Float32Array(MAX_GAS_PARTICLES * 4);
 
@@ -83,7 +85,7 @@ export function createGas(random = Math.random) {
   // Particles seeded this frame, whose acceleration is not known yet.
   const fresh = [];
   const seed = (i, source, howMany) => {
-    const radius = diskRadius(source.mass);
+    const radius = diskRadius(source.mass, source.size);
     for (let s = 0; s < howMany && count < MAX_GAS_PARTICLES; s++) {
       const angle = random() * Math.PI * 2;
       const r = radius * (RIM_INNER + (RIM_OUTER - RIM_INNER) * Math.sqrt(random()));
@@ -91,7 +93,7 @@ export function createGas(random = Math.random) {
       // Disk frame: plane x-z, spin axis +y; the shader's disk turns one way, so does the gas.
       const local = [Math.cos(angle) * r, height, Math.sin(angle) * r];
       // The Paczynski-Wiita orbital speed sqrt(m r) / (r - rs) (see accelerate), as the shader turns the disk.
-      const rs = schwarzschildOf(source.mass);
+      const rs = schwarzschildOf(source.mass, source.size);
       const speed = Math.sqrt(source.mass * r) / (r - rs);
       const localVelocity = [-Math.sin(angle) * speed, 0, Math.cos(angle) * speed];
       const offset = quatRotate(source.orientation, local);
@@ -122,10 +124,61 @@ export function createGas(random = Math.random) {
         if (lastBorn[i] !== null && lastBorn[i] !== source.born) {
           for (let n = 0; n < count; n++) if (origin[n] === i) origin[n] = -1;
           onRim[i] = 0;
+          lastOrientation[i] = null;
         }
         lastBorn[i] = source.born;
       });
       const span = Math.min(duration, 0.5);
+      // A disk precesses as a whole (pressure and viscosity tie its rings together), and a merged hole's
+      // disk lines up with the pair's orbit at once: the gas round it, within the carry radius and fading
+      // out there, turns with it about the hole, so torn gas does not keep circling in the old plane.
+      sources.forEach((source, i) => {
+        const before = lastOrientation[i];
+        if (!before || !source.mass) {
+          lastOrientation[i] = [...source.orientation];
+          return;
+        }
+        const q = source.orientation;
+        // turn = q * conjugate(before)
+        const c = [-before[0], -before[1], -before[2], before[3]];
+        const turn = [
+          q[3] * c[0] + q[0] * c[3] + q[1] * c[2] - q[2] * c[1],
+          q[3] * c[1] - q[0] * c[2] + q[1] * c[3] + q[2] * c[0],
+          q[3] * c[2] + q[0] * c[1] - q[1] * c[0] + q[2] * c[3],
+          q[3] * c[3] - q[0] * c[0] - q[1] * c[1] - q[2] * c[2],
+        ];
+        const sinHalf = Math.hypot(turn[0], turn[1], turn[2]);
+        const angle = 2 * Math.atan2(sinHalf, Math.abs(turn[3])) * Math.sign(turn[3] || 1);
+        // Precession turns a disk a little each frame: the gas is turned once that adds up to 0.2 degrees.
+        if (Math.abs(angle) < 0.0035) return;
+        lastOrientation[i] = [...source.orientation];
+        const axis = [turn[0] / sinHalf, turn[1] / sinHalf, turn[2] / sinHalf];
+        const reach2 = (CARRY_RADIUS * diskRadius(source.mass, source.size)) ** 2;
+        const center = source.position;
+        const [kx, ky, kz] = axis;
+        const [cx, cy, cz] = center;
+        const [ux, uy, uz] = source.velocity;
+        // Turns (x, y, z) by theta about the axis (Rodrigues), into turned.
+        const turned = [0, 0, 0];
+        const rotate = (x, y, z, cos, sin) => {
+          const along = (kx * x + ky * y + kz * z) * (1 - cos);
+          turned[0] = x * cos + (ky * z - kz * y) * sin + kx * along;
+          turned[1] = y * cos + (kz * x - kx * z) * sin + ky * along;
+          turned[2] = z * cos + (kx * y - ky * x) * sin + kz * along;
+        };
+        for (let n = 0; n < count; n++) {
+          const o = n * 3;
+          const dx = position[o] - cx, dy = position[o + 1] - cy, dz = position[o + 2] - cz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > 4 * reach2) continue;
+          const theta = angle * Math.exp(-d2 / reach2);
+          const cos = Math.cos(theta), sin = Math.sin(theta);
+          rotate(dx, dy, dz, cos, sin);
+          position[o] = cx + turned[0]; position[o + 1] = cy + turned[1]; position[o + 2] = cz + turned[2];
+          rotate(velocity[o] - ux, velocity[o + 1] - uy, velocity[o + 2] - uz, cos, sin);
+          velocity[o] = ux + turned[0]; velocity[o + 1] = uy + turned[1]; velocity[o + 2] = uz + turned[2];
+        }
+      });
       sources.forEach((source, i) => {
         if (!source.mass) return;
         const missing = Math.min(RIM_PARTICLES - onRim[i], Math.ceil(RIM_FILL_RATE * span));
@@ -134,7 +187,7 @@ export function createGas(random = Math.random) {
       const steps = Math.max(1, Math.ceil(span / MAX_STEP));
       const dt = span / steps;
       const holes = sources.map((s) => [s.position[0], s.position[1], s.position[2], s.mass]);
-      const radii = sources.map((s) => diskRadius(s.mass));
+      const radii = sources.map((s) => diskRadius(s.mass, s.size));
       // Each hole's push other than gravity: its change of velocity, less the other holes' pull.
       const push = sources.map((source, h) => {
         if (!lastVelocity) return [0, 0, 0];
@@ -150,7 +203,7 @@ export function createGas(random = Math.random) {
       });
       lastVelocity = sources.map((source) => [...source.velocity]);
       const soft2 = SOFTENING * SOFTENING;
-      const rs = holes.map((h) => schwarzschildOf(h[3]));
+      const rs = sources.map((s) => schwarzschildOf(s.mass, s.size));
       const carry2 = radii.map((r) => (CARRY_RADIUS * r) ** 2);
       const accelerate = (x, y, z, out) => {
         let ax = 0, ay = 0, az = 0;
@@ -220,7 +273,7 @@ export function createGas(random = Math.random) {
     },
     // The particles to draw: scene-unit positions and brightness (0 for gas still inside a disk).
     drawList(sources) {
-      const radii = sources.map((s) => diskRadius(s.mass));
+      const radii = sources.map((s) => diskRadius(s.mass, s.size));
       let out = 0;
       for (let n = 0; n < count; n++) {
         if (!seen[n]) continue;

@@ -1,20 +1,22 @@
 // Three black holes pulling on each other (ThreeBodySimulation.swift in the macOS app, same numbers).
 //
-// Plain Newtonian three-body motion soon pairs two bodies up tight and flings the third away. Here:
-// - gravity is softened at short range, so most passes are gentle;
+// Newtonian three-body motion, made to fit a screen and kept close to the real thing:
+// - gravity is softened only at short range (SOFTENING, a few shadow widths), so close passes sling and
+//   capture as point masses do;
 // - soft walls just outside the visible frame push a body back once it nears an edge (a force growing
 //   with the square of how far it went in), so it can reach the corners but bounces back into the photo.
-//   The box is deep: it runs from far behind the middle to well toward the camera (Z_BACK, Z_FRONT), and
-//   its sides follow the view's perspective, so a hole near the camera is held in as tightly as one far
-//   away. With room in depth, two holes that line up on screen usually pass one behind the other;
-// - a speed limit (MAX_SPEED) eases off close-pass slingshots and flings;
-// - a close pair loses orbital energy to gravitational waves (INSPIRAL_GAIN), so a near pass can capture
-//   it into a binary that spirals in and merges when their shadows touch (see merge()): the remnant keeps the momentum, loses a few percent of the mass to
-//   the waves, gets a recoil kick, and its disk lines up with the pair's orbit. A new hole of a different
-//   mass then comes in from the edge of the frame, so there are always three.
-// Starting from a slightly tilted, unequal-mass figure-eight, the motion never repeats. Checked over 3000
-// time units (16:10 frame, default zoom): a merger every 72 s or so (most 10-213 s apart), screen speed
-// 0.6 scene units a second typically and 1.3 at the 99th percentile.
+//   The box has some depth (Z_BACK, Z_FRONT) and its sides follow the view's perspective; in the
+//   360-degree view it is a cube (fitFrame);
+// - a speed limit (MAX_SPEED, about half the speed of light at this scale) eases off the wildest flings;
+// - a close pair loses orbital energy to gravitational waves at the quadrupole formula's rate
+//   (INSPIRAL_GAIN), so a near pass can capture it into a binary that spirals in and merges when their
+//   shadows touch (see merge()): the remnant keeps the momentum, loses a few percent of the mass to the
+//   waves, gets a recoil kick, and its disk lines up with the pair's orbit. A new hole of a different mass
+//   then falls in from the edge of the frame on a narrow orbit, as a hole drawn into a group does.
+// Why mergers take a while even so: a pair's inspiral time grows as the fourth power of its size (Peters
+// 1964), so a wide pair circles for minutes; narrow, eccentric orbits and close three-body passes are
+// what bring holes together. Checked over 1500 time units (16:10 frame, default zoom): with three holes a
+// merger every 30-55 s (fixed view, half-size holes) or 20 s (360-degree cube); with two, every 60-75 s.
 //
 // Each hole carries an accretion disk; another hole passing close raises tidal spiral arms on it and
 // turns the disk's spin axis (see PRECESSION_GAIN). A hole can also be grabbed and flung. gravitySignal()
@@ -28,13 +30,16 @@ const LENSING_PER_MASS = 0.43;
 // Scene units per simulation unit.
 export const SCENE_SCALE = 4.2;
 
-const SOFTENING = 1.2;
+// Gravity is softened inside about this distance (a quarter of a unit: a heavy hole's shadow is 0.15
+// across). Little enough that close passes are near the point-mass ones (slingshots, captures into tight
+// pairs), enough that the steps stay accurate through them.
+const SOFTENING = 0.25;
 // The box's depth in simulation units: how far behind the middle and toward the camera the walls stand.
-const Z_BACK = 10;
-const Z_FRONT = 5;
+const Z_BACK = 5;
+const Z_FRONT = 2.5;
 // The 360-degree view's cube, as a share of the frame's half height at the middle (main.js puts the camera
 // far enough back that its nearest face still fits on screen).
-const CUBE_FILL = 0.75;
+const CUBE_FILL = 1.0;
 const WALL_MARGIN = 0.9;
 const WALL_STRENGTH = 40;
 const MAX_STEP = 0.004;
@@ -57,14 +62,16 @@ const MAX_FLING_SPEED = 6;
 // the holes reached on their own (close passes whipped them across the screen). Faster than this, a drag
 // brings the speed back down over SPEED_RELAX time units, so flings and slingshots ease off instead of
 // stopping dead. Gentle orbits stay well under it (a close pair circles at about 0.4).
-const MAX_SPEED = 1.0;
+const MAX_SPEED = 2.5;
 const SPEED_RELAX = 0.05;
 // Gravitational-wave inspiral: a pair at distance r loses orbital energy at a rate that grows steeply as
 // they close (the quadrupole formula gives mu^2 M^3 / r^5). Taken as a drag on the pair's relative
 // velocity at rate INSPIRAL_GAIN * mu * M^2 / (r^2 + INSPIRAL_SOFTENING^2)^2 per time unit (mu the
 // reduced mass, M the total), which removes energy at that rate for an orbit (v^2 ~ M / r), and keeps
 // the pair's momentum. Far apart it is nothing; a pair that comes close is soon captured and spirals in.
-const INSPIRAL_GAIN = 0.01;
+// The quadrupole formula's own coefficient, 32/5 / c^5, with the speed of light that makes a hole's drawn
+// size its Schwarzschild radius (rs = 2 m / c^2 at full size: c = 4.4 simulation units per time unit).
+const INSPIRAL_GAIN = 0.004;
 const INSPIRAL_SOFTENING = 0.35;
 // Two holes merge when their centres are within MERGE_SHADOWS * (sum of their Schwarzschild radii): about
 // where their shadows (2.6 radii across each) touch.
@@ -88,6 +95,12 @@ const SPAWN_MASS_MIN = 0.35;
 const SPAWN_MASS_MAX = 1.0;
 const SPAWN_MASS_GAP = 0.15;
 const SPAWN_FADE = 0.6;
+// Its speed: across, and toward the others, as fractions of the circular-orbit speed there. A hole falling
+// into a group comes in on a narrow orbit; a pair on one passes close each time round, and loses energy to
+// gravitational waves there (Peters 1964: the inspiral is (1 - e^2)^3.5 times as long for eccentricity e
+// as for a circle), so it merges in tens of seconds where a circle of the same size takes many minutes.
+const SPAWN_TANGENTIAL = 0.35;
+const SPAWN_INFALL = 0.3;
 // After a merger the remnant's disk feels the sudden mass loss (its gas is suddenly less bound, orbits
 // turn eccentric and cross): a bright shock ring runs outward through it (Rossi et al. 2010; Corrales,
 // Haiman & MacFadyen 2010). FLARE_SPEED in hole radii per time unit, fading over FLARE_DECAY time units,
@@ -121,7 +134,7 @@ function quatMultiply(a, b) {
   ];
 }
 
-function quatAxisAngle(axis, angle) {
+export function quatAxisAngle(axis, angle) {
   const s = Math.sin(angle / 2);
   return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(angle / 2)];
 }
@@ -270,7 +283,9 @@ export function createThreeBody(random = Math.random, count = 3) {
   };
   let a = accelerations();
 
-  const schwarzschild = (i) => (LENSING_PER_MASS * m[i]) / SCENE_SCALE;
+  // The holes' drawn size, as a share of their full size (the fixed view shows them at half: setSizeScale).
+  let sizeScale = 1;
+  const schwarzschild = (i) => (LENSING_PER_MASS * m[i] * sizeScale) / SCENE_SCALE;
 
   // Holes i and j become one (in slot i); slot j gets a new hole.
   const merge = (i, j) => {
@@ -331,12 +346,24 @@ export function createThreeBody(random = Math.random, count = 3) {
     }
     m[j] = mass;
     p[j] = best;
-    // Round the middle at about the speed of a loose orbit there, a little inward.
-    const radius = Math.hypot(best[0], best[1]);
+    // Falling in toward the others' centre of mass on a long, narrow orbit (SPAWN_TANGENTIAL, SPAWN_INFALL),
+    // as a hole drawn into a group arrives: not circling it far out.
     const pull = others.reduce((sum, k) => sum + m[k], 0) || 1;
-    const speed = Math.min(MAX_SPEED * 0.8, 0.8 * Math.sqrt(pull / Math.max(radius, 0.5)));
+    const center = [0, 1, 2].map((a) => others.reduce((sum, k) => sum + m[k] * p[k][a], 0) / pull);
+    const drift = [0, 1, 2].map((a) => others.reduce((sum, k) => sum + m[k] * v[k][a], 0) / pull);
+    const rel = [0, 1, 2].map((a) => best[a] - center[a]);
+    const radius = Math.max(Math.hypot(...rel), 1e-3);
+    const inward = rel.map((x) => -x / radius);
+    // Mostly across the screen, so the orbit is seen face-on rather than edge-on.
     const turn = random() < 0.5 ? -1 : 1;
-    v[j] = [(-best[1] * turn - 0.3 * best[0]) / radius * speed, (best[0] * turn - 0.3 * best[1]) / radius * speed, 0];
+    const axis = [(random() - 0.5) * 0.6, (random() - 0.5) * 0.6, turn];
+    let side = [axis[1] * rel[2] - axis[2] * rel[1], axis[2] * rel[0] - axis[0] * rel[2], axis[0] * rel[1] - axis[1] * rel[0]];
+    const sideLength = Math.hypot(...side) || 1;
+    side = side.map((x) => x / sideLength);
+    const circular = Math.sqrt(pull / Math.max(radius, 0.5));
+    v[j] = [0, 1, 2].map((a) => drift[a] + circular * (SPAWN_TANGENTIAL * side[a] + SPAWN_INFALL * inward[a]));
+    const speed = Math.hypot(...v[j]);
+    if (speed > MAX_SPEED * 0.8) v[j] = v[j].map((x) => (x * MAX_SPEED * 0.8) / speed);
     orientations[j] = quatMultiply(quatAxisAngle([1, 0, 0], (random() - 0.5) * 1.2), quatAxisAngle([0, 0, 1], (random() - 0.5) * 1.2));
     born[j] = time;
     flares[j] = { at: -1e3, strength: 0 };
@@ -438,14 +465,22 @@ export function createThreeBody(random = Math.random, count = 3) {
         if (!m[i]) return [0, 0, 5000, 0];
         const fade = Math.min(1, Math.max(0, (time - born[i]) / SPAWN_FADE));
         const grow = fade * fade * (3 - 2 * fade);
-        return [q[0] * SCENE_SCALE, q[1] * SCENE_SCALE, q[2] * SCENE_SCALE, LENSING_PER_MASS * m[i] * Math.max(grow, 0.02)];
+        return [q[0] * SCENE_SCALE, q[1] * SCENE_SCALE, q[2] * SCENE_SCALE, LENSING_PER_MASS * m[i] * sizeScale * Math.max(grow, 0.02)];
       });
     },
     // Each hole's mass.
     // What the gas around the holes needs (gas.js): each hole's position and velocity (simulation units),
     // mass, disk orientation, and when it was born (a new time is a new hole in that slot).
     gasSources() {
-      return [0, 1, 2].map((i) => ({ position: p[i], velocity: v[i], mass: m[i], orientation: orientations[i], born: born[i] }));
+      return [0, 1, 2].map((i) => ({ position: p[i], velocity: v[i], mass: m[i], orientation: orientations[i], born: born[i], size: sizeScale }));
+    },
+    // Draws the holes (shadow, disk, and where they merge) at `scale` of their full size; their masses and
+    // pulls are unchanged.
+    setSizeScale(scale) {
+      sizeScale = scale;
+    },
+    get sizeScale() {
+      return sizeScale;
     },
     masses() {
       return [...m];
