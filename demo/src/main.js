@@ -13,8 +13,11 @@ import { createGas, MAX_GAS_PARTICLES } from './gas.js';
 // Settings (SettingsStore.swift)
 
 const PRESETS = {
-  // single-medium-save, shown as "Light"
-  light: { id: 'single-medium-save', label: 'Light', renderScale: 0.9, traceSteps: 246, stepSize: 0.104, diskNoiseLod: 3, baseSceneTargetFPS: 30 },
+  // single-medium-save, shown as "Light": cheaper frames (a smaller scene texture, fewer noise octaves,
+  // longer ray steps) at the full frame rate. The native preset renders 30 scenes a second and fills in
+  // between by reprojection, which the moving holes of the 2- and 3-hole scenes cannot use: there it
+  // showed fewer frames than Medium.
+  light: { id: 'single-medium-save', label: 'Light', renderScale: 0.75, traceSteps: 246, stepSize: 0.104, diskNoiseLod: 3, baseSceneTargetFPS: 60 },
   // single-medium, shown as "Medium"
   medium: { id: 'single-medium', label: 'Medium', renderScale: 1.0, traceSteps: 300, stepSize: 0.1, diskNoiseLod: 5, baseSceneTargetFPS: 60 },
 };
@@ -751,7 +754,7 @@ function buildColorMapData() {
 
 async function initGPU() {
   if (!navigator.gpu) {
-    throw new Error(t('noWebGPU'));
+    throw new Error(t(/firefox\//i.test(navigator.userAgent) ? 'noWebGPUFirefox' : 'noWebGPU'));
   }
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new Error(t('noAdapter'));
@@ -1100,8 +1103,10 @@ function encodeComposite(encoder, previous, current, blend, useInterpolation) {
 // second image inside the ring is left out, gas that lands on a shadow is hidden, and gas whose line of
 // sight crosses a disk (unbent, the disk's plane and radius as the shader's) is dimmed by the disk's gas,
 // most near the hole, where the disk is thickest.
-const GAS_DOT_PIXELS = 3.2;
-const GAS_GLOW = 0.3;
+// Half the dot's width in pixels, and its brightness at the centre (a Gaussian, fading to nothing at the
+// edge, so neighbouring dots blend into a haze).
+const GAS_DOT_PIXELS = 5.5;
+const GAS_GLOW = 0.13;
 function createGasPipeline() {
   const module = device.createShaderModule({
     code: `
@@ -1167,7 +1172,7 @@ function createGasPipeline() {
         return out;
       }
       @fragment fn fs(in: V) -> @location(0) vec4f {
-        let glow = exp(-dot(in.corner, in.corner) * 3.0) * in.brightness;
+        let glow = max(exp(-dot(in.corner, in.corner) * 4.5) - 0.011, 0.0) * in.brightness;
         return vec4f(vec3f(1.0, 0.64, 0.34) * glow * ${GAS_GLOW}, 0.0);
       }
     `,

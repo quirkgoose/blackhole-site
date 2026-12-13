@@ -301,7 +301,35 @@ struct DiskState {
 const kTidePitch = 2.5;
 
 // tide, tideAngle: tidal spiral arms raised by another hole (three-body mode; 0 for none).
-fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32, height: f32, tide: f32, tideAngle: f32) -> DiskState {
+// The disk's noise at a sample coordinate (toSpherical, azimuth and height scaled), octaves up to the LOD.
+fn diskNoise(coord: vec3f, drift: f32) -> f32 {
+  var noiseValue = 1.0;
+  var sampleCoord = coord;
+  let lod = i32(u.diskNoiseLod);
+  for (var i = 0; i < 8; i++) {
+    if (i >= lod) {
+      break;
+    }
+    let fi = f32(i) + 1.0;
+    noiseValue *= 0.5 * snoise(sampleCoord * fi * fi * u.diskNoiseScale) + 0.5;
+    let sgn = select(-1.0, 1.0, i % 2 == 0);
+    sampleCoord.y += sgn * drift;
+  }
+  return noiseValue;
+}
+
+// Three-body disks turn as their gas orbits (gas.js has the same law): at rho of the hole's radii the
+// angular speed is the Paczynski-Wiita one, omega = sqrt(m / r) / (r - rs), which is Kepler's far out and
+// faster close in, as near a real hole. In the hole's radii and seconds that is kepler / (sqrt(rho)
+// (rho - 1)), kepler = kKeplerRate / (the hole's lensing mass): rs = 0.43 m / SCENE_SCALE simulation units,
+// G = 1, and THREE_BODY_TIME_SCALE simulation units a second (three-body.js, main.js).
+const kKeplerRate = 3.94;
+// The inner disk turns many times faster than the outer, so a pattern carried round with it would be wound
+// into ever finer rings. It is carried for kKeplerFlowPeriod seconds at most: two copies half a period
+// apart, each starting over in turn, cross-fade (a flow map).
+const kKeplerFlowPeriod = 3.0;
+
+fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32, gain: f32, height: f32, tide: f32, tideAngle: f32, kepler: f32) -> DiskState {
   var state = stateIn;
   // Black hole: diskInnerFloor = horizon * 1.08.
   let innerRadius = max(u.diskInnerRadius, kEventHorizonRadius * 1.08);
@@ -332,16 +360,21 @@ fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32
   }
 
   var noiseValue = 1.0;
-  var sampleCoord = sphericalCoord;
-  let lod = i32(u.diskNoiseLod);
-  for (var i = 0; i < 8; i++) {
-    if (i >= lod) {
-      break;
-    }
-    let fi = f32(i) + 1.0;
-    noiseValue *= 0.5 * snoise(sampleCoord * fi * fi * u.diskNoiseScale) + 0.5;
-    let sgn = select(-1.0, 1.0, i % 2 == 0);
-    sampleCoord.y += sgn * (u.time * u.diskSpeed + u.diskPhaseOffset);
+  if (kepler > 0.0) {
+    // Turning toward +azimuth, as the gas and the Doppler shading below: read where the gas was.
+    let rho = max(sphericalCoord.x, 1.1);
+    let omega = kepler / (sqrt(rho) * (rho - 1.0));
+    let cycle = u.time / kKeplerFlowPeriod;
+    let phaseA = fract(cycle);
+    let phaseB = fract(cycle + 0.5);
+    var coordA = sphericalCoord;
+    var coordB = sphericalCoord;
+    // .y is twice the azimuth (toSpherical above).
+    coordA.y -= 2.0 * omega * phaseA * kKeplerFlowPeriod;
+    coordB.y -= 2.0 * omega * phaseB * kKeplerFlowPeriod;
+    noiseValue = mix(diskNoise(coordB, 0.0), diskNoise(coordA, 0.0), 1.0 - abs(2.0 * phaseA - 1.0));
+  } else {
+    noiseValue = diskNoise(sphericalCoord, u.time * u.diskSpeed + u.diskPhaseOffset);
   }
 
   let dustColor = textureSampleLevel(
@@ -474,11 +507,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0, 0.0);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0, 0.0);
       }
     }
 
@@ -553,6 +586,8 @@ struct ThreeBodyTrace {
   color: vec3f,
   direction: vec3f,
   captured: bool,
+  // Closest approach to any hole, in that hole's own radii.
+  closest: f32,
 };
 
 fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
@@ -616,7 +651,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       direction = normalize(direction + tail);
       break;
     }
-    let stepLength = clamp(nearest * clamp(0.015 * nearestRadii, 0.09, 0.3), 0.02, stepLimit);
+    // Light's smaller step budget (traceSteps 246 against Medium's 300) takes longer steps.
+    let stepBudget = clamp(300.0 / max(u.traceSteps, 1.0), 1.0, 1.6);
+    let stepLength = clamp(nearest * clamp(0.015 * nearestRadii * stepBudget, 0.09, 0.3 * stepBudget), 0.02, stepLimit);
     var ray = direction * stepLength;
     // The pull is taken at the middle of the step: accurate enough for the long steps far out.
     let midpoint = pos + ray * 0.5;
@@ -643,7 +680,7 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
         // A merger's shock ring: the gas brightens where the ring passes, and a little everywhere.
         let ring = (length(seg.pos.xz) - flareRadii[b]) / 0.9;
         let gain = 1.0 + flares[b] * (0.35 + 2.5 * exp(-ring * ring));
-        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b]);
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b], kKeplerRate / max(bodies[b].w, 0.05));
       }
     }
   }
@@ -652,9 +689,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
   let glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
   let emissive = webToneMap(disk.color);
   if (captured) {
-    return ThreeBodyTrace(emissive + glow * smoothstep(1.08, 1.48, closest), direction, true);
+    return ThreeBodyTrace(emissive + glow * smoothstep(1.08, 1.48, closest), direction, true, closest);
   }
-  return ThreeBodyTrace(emissive + glow, direction, false);
+  return ThreeBodyTrace(emissive + glow, direction, false, closest);
 }
 
 @fragment
@@ -673,8 +710,14 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
     }
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
     let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope));
-    let dx = dpdx(screenUV);
-    let dy = dpdy(screenUV);
+    // A ray that wound round a hole near its photon sphere (closest approach under about 2 radii) lands on
+    // the photo almost at random from one pixel to the next: a speckled ring of odd colours between the
+    // shadow and the disk. What such a pixel sees is a tiny, squeezed copy of the whole sky, so the photo is
+    // read blurred there, toward its average.
+    let winding = 1.0 - smoothstep(1.45, 2.3, trace.closest);
+    let blur = 1.0 + 60.0 * winding * winding;
+    let dx = dpdx(screenUV) * blur;
+    let dy = dpdy(screenUV) * blur;
     let background = select(photoFootprintDisplay(screenUV, dx, dy), vec3f(0.0), trace.captured);
     return vec4f(clamp(background + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
   }

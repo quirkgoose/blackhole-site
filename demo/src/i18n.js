@@ -47,6 +47,8 @@ const strings = {
     fallback: 'Could not load {label}; showing {fallback} instead',
     firstDownload: 'Downloads {size} once',
     noWebGPU: 'This browser does not support WebGPU. Open it in Chrome 113+, Edge, or Safari 26+.',
+    noWebGPUFirefox:
+      'Firefox has WebGPU turned off here (Firefox turns it on only for some systems so far). Open about:config, set dom.webgpu.enabled to true and reload, or use Chrome, Edge or Safari 26+.',
     noAdapter: 'No WebGPU adapter was found.',
     deviceLost: 'The GPU device was lost: {message}',
     shaderError: 'WGSL compile error:',
@@ -98,6 +100,8 @@ const strings = {
     fallback: '{label}을(를) 불러오지 못해 {fallback}을(를) 대신 보여줍니다',
     firstDownload: '처음 한 번 {size} 받기',
     noWebGPU: '이 브라우저는 WebGPU를 지원하지 않습니다. Chrome 113 이상, Edge, Safari 26 이상에서 열어 주세요.',
+    noWebGPUFirefox:
+      '이 Firefox에서는 WebGPU가 꺼져 있습니다 (Firefox는 아직 일부 환경에서만 켜 둡니다). about:config에서 dom.webgpu.enabled를 true로 바꾸고 새로고침하거나, Chrome·Edge·Safari 26 이상에서 열어 주세요.',
     noAdapter: 'WebGPU 어댑터를 찾지 못했습니다.',
     deviceLost: 'GPU 장치가 사라졌습니다: {message}',
     shaderError: 'WGSL 컴파일 오류:',

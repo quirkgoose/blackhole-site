@@ -46,6 +46,8 @@ const LENSING_PER_MASS = 0.43;
 
 // Each hole's disk radius in simulation units.
 const diskRadius = (mass) => (DISK_OUTER_RADII * LENSING_PER_MASS * mass) / SCENE_SCALE;
+// A hole's Schwarzschild radius (its shadow's scale) in simulation units.
+const schwarzschildOf = (mass) => (LENSING_PER_MASS * mass) / SCENE_SCALE;
 
 export function createGas(random = Math.random) {
   const position = new Float32Array(MAX_GAS_PARTICLES * 3);
@@ -88,7 +90,9 @@ export function createGas(random = Math.random) {
       const height = (random() - 0.5) * 2 * RIM_THICKNESS * radius;
       // Disk frame: plane x-z, spin axis +y; the shader's disk turns one way, so does the gas.
       const local = [Math.cos(angle) * r, height, Math.sin(angle) * r];
-      const speed = Math.sqrt(source.mass / Math.hypot(r, SOFTENING));
+      // The Paczynski-Wiita orbital speed sqrt(m r) / (r - rs) (see accelerate), as the shader turns the disk.
+      const rs = schwarzschildOf(source.mass);
+      const speed = Math.sqrt(source.mass * r) / (r - rs);
       const localVelocity = [-Math.sin(angle) * speed, 0, Math.cos(angle) * speed];
       const offset = quatRotate(source.orientation, local);
       const orbit = quatRotate(source.orientation, localVelocity);
@@ -146,14 +150,18 @@ export function createGas(random = Math.random) {
       });
       lastVelocity = sources.map((source) => [...source.velocity]);
       const soft2 = SOFTENING * SOFTENING;
+      const rs = holes.map((h) => schwarzschildOf(h[3]));
       const carry2 = radii.map((r) => (CARRY_RADIUS * r) ** 2);
       const accelerate = (x, y, z, out) => {
         let ax = 0, ay = 0, az = 0;
         for (let h = 0; h < 3; h++) {
           const dx = holes[h][0] - x, dy = holes[h][1] - y, dz = holes[h][2] - z;
           const d2 = dx * dx + dy * dy + dz * dz;
-          const r2 = d2 + soft2;
-          const f = holes[h][3] / (r2 * Math.sqrt(r2));
+          // Paczynski-Wiita gravity, m / (r - rs)^2: Newton's far out, stronger close in, as a real hole's
+          // (it gives the right innermost stable orbit, 3 rs). Softened a little, and held finite inside 1.2 rs.
+          const r = Math.sqrt(d2 + soft2);
+          const gap = Math.max(r - rs[h], 0.2 * rs[h] + 1e-4);
+          const f = holes[h][3] / (gap * gap * r);
           ax += dx * f; ay += dy * f; az += dz * f;
           const carry = Math.exp(-d2 / carry2[h]);
           ax += push[h][0] * carry; ay += push[h][1] * carry; az += push[h][2] * carry;
