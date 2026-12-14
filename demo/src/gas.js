@@ -1,7 +1,8 @@
 // Gas torn off the accretion disks in three-body mode, as many small test particles.
 //
-// Each disk's outer rim is kept stocked with particles on circular orbits round its hole (in the disk's
-// plane, at RIM_INNER..RIM_OUTER of the disk's radius). From then on a particle only feels the three holes'
+// Each disk's outer rim holds particles on circular orbits round its hole (in the disk's plane, at
+// RIM_INNER..RIM_OUTER of the disk's radius); gas it loses is restocked slowly (RIM_RECOVER), and the disk
+// is drawn thinner and smaller meanwhile (fullness). From then on a particle only feels the three holes'
 // gravity, so where nothing disturbs it it simply goes round inside the disk (where the shader already
 // draws the disk, so it stays hidden). A hole passing close pulls the rim out: tidal tails flung outward on
 // the far side and a stream falling toward the other hole through the point between them, as in real
@@ -14,19 +15,26 @@
 // blobs), the particles are not fluid and not gridded: each is drawn as a dot a pixel or two across, and
 // streams look smooth because there are many of them. Gas is not lensed.
 
-import { quatRotate, SCENE_SCALE, DISK_OUTER_RADII } from './three-body.js';
+import { quatRotate, SCENE_SCALE, DISK_OUTER_RADII, SOFTENING as HOLE_SOFTENING } from './three-body.js';
 
 export const MAX_GAS_PARTICLES = 16000;
 // Particles kept on each disk's rim.
 const RIM_PARTICLES = 4500;
 // New rim particles per disk per time unit, at most (so a rim stocks up over about a second on screen).
-const RIM_FILL_RATE = 30000;
+// A new hole arrives with its rim full. Gas a disk loses comes back over RIM_RECOVER time units (about 20 s
+// on screen): fed from further out, as a real disk's outer parts are restocked by infall. Meanwhile the
+// disk is drawn thinner and smaller (fullness), as one stripped by a tide or blown out by a merger is.
+const RIM_RECOVER = 4;
 const RIM_INNER = 0.8;
-const RIM_OUTER = 1.0;
+const RIM_OUTER = 0.95;
 // A little thickness and random motion, so streams are not perfect sheets.
 const RIM_THICKNESS = 0.04;
-const RIM_JITTER = 0.02;
+const RIM_JITTER = 0.006;
 const VISIBLE_FROM = 1.08;
+// Torn gas brightens from VISIBLE_FROM to FULL_FROM of the disk radius: gas just outside a rim (still on a
+// near-circular orbit, really the disk's own outskirts) stays faint, like the disk's dim outer edge, so no
+// bright ring stands apart from the disk.
+const FULL_FROM = 1.6;
 const SWALLOW_INSIDE = 0.55;
 // Time units (0.3 a second in the web app): a particle lives about 40 s on screen.
 const LIFETIME = 12;
@@ -38,8 +46,12 @@ const MAX_STEP = 0.005;
 // limit, a drag by the pointer). Gas near a hole gets the same push, so a disk is not left behind when its
 // hole bounces off a wall: in full within CARRY_RADIUS of the hole's disk radius, fading out beyond.
 const CARRY_RADIUS = 1.6;
-// Gravity between the holes as three-body.js has it (softened), to tell those pushes from gravity.
-const HOLE_SOFTENING = 1.2;
+// Gravity between the holes is softened (three-body.js SOFTENING). Gas well away from a hole feels that
+// hole's pull softened the same way, so a disk and its hole fall together through the others' field (only
+// the real tide, the field's difference across the disk, pulls gas off); within a disk radius of a hole
+// its pull is the full, unsoftened one. Without this the gas fell faster than its own hole at a close pass
+// and was stripped at every one.
+const FIELD_BLEND = 2;
 // A particle this far outside the frame's box is dropped.
 const ESCAPE = 14;
 const LENSING_PER_MASS = 0.43;
@@ -62,6 +74,10 @@ export function createGas(random = Math.random) {
   let count = 0;
   const onRim = [0, 0, 0];
   const lastBorn = [null, null, null];
+  // Each disk's drawn size last time (three-body.js setSizeScale), to scale its gas with it.
+  const lastSize = [null, null, null];
+  // Rim particles each hole is due (fresh holes get a full rim at once).
+  const stocked = [false, false, false];
   // Each disk's orientation last time, to turn its gas with it.
   const lastOrientation = [null, null, null];
   // For drawing: x, y, z in scene units and brightness, per particle.
@@ -125,8 +141,29 @@ export function createGas(random = Math.random) {
           for (let n = 0; n < count; n++) if (origin[n] === i) origin[n] = -1;
           onRim[i] = 0;
           lastOrientation[i] = null;
+          stocked[i] = false;
         }
         lastBorn[i] = source.born;
+      });
+      // The view drew the holes at another size (fixed view: half): the gas round each scales with its disk,
+      // its orbits kept circular (speed as 1 / sqrt(size)).
+      sources.forEach((source, i) => {
+        const before = lastSize[i];
+        lastSize[i] = source.size;
+        if (before === null || before === source.size || !source.mass) return;
+        const ratio = source.size / before;
+        const reach2 = (CARRY_RADIUS * diskRadius(source.mass, before)) ** 2;
+        const spin = 1 / Math.sqrt(ratio);
+        for (let n = 0; n < count; n++) {
+          const o = n * 3;
+          let d2 = 0;
+          for (let k = 0; k < 3; k++) d2 += (position[o + k] - source.position[k]) ** 2;
+          if (d2 > reach2 && origin[n] !== i) continue;
+          for (let k = 0; k < 3; k++) {
+            position[o + k] = source.position[k] + (position[o + k] - source.position[k]) * ratio;
+            velocity[o + k] = source.velocity[k] + (velocity[o + k] - source.velocity[k]) * spin;
+          }
+        }
       });
       const span = Math.min(duration, 0.5);
       // A disk precesses as a whole (pressure and viscosity tie its rings together), and a merged hole's
@@ -181,8 +218,10 @@ export function createGas(random = Math.random) {
       });
       sources.forEach((source, i) => {
         if (!source.mass) return;
-        const missing = Math.min(RIM_PARTICLES - onRim[i], Math.ceil(RIM_FILL_RATE * span));
+        const rate = stocked[i] ? Math.ceil((RIM_PARTICLES / RIM_RECOVER) * span) : RIM_PARTICLES;
+        const missing = Math.min(RIM_PARTICLES - onRim[i], rate);
         if (missing > 0) seed(i, source, missing);
+        stocked[i] = true;
       });
       const steps = Math.max(1, Math.ceil(span / MAX_STEP));
       const dt = span / steps;
@@ -203,16 +242,21 @@ export function createGas(random = Math.random) {
       });
       lastVelocity = sources.map((source) => [...source.velocity]);
       const soft2 = SOFTENING * SOFTENING;
+      const holeSoft2 = HOLE_SOFTENING * HOLE_SOFTENING;
       const rs = sources.map((s) => schwarzschildOf(s.mass, s.size));
       const carry2 = radii.map((r) => (CARRY_RADIUS * r) ** 2);
-      const accelerate = (x, y, z, out) => {
+      const radii2 = radii.map((r) => r * r);
+      // `home`: the hole the particle came from; its own hole's pull is never softened.
+      const accelerate = (x, y, z, home, out) => {
         let ax = 0, ay = 0, az = 0;
         for (let h = 0; h < 3; h++) {
           const dx = holes[h][0] - x, dy = holes[h][1] - y, dz = holes[h][2] - z;
           const d2 = dx * dx + dy * dy + dz * dz;
           // Paczynski-Wiita gravity, m / (r - rs)^2: Newton's far out, stronger close in, as a real hole's
           // (it gives the right innermost stable orbit, 3 rs). Softened a little, and held finite inside 1.2 rs.
-          const r = Math.sqrt(d2 + soft2);
+          // Away from the hole, softened as the holes' own pull is (FIELD_BLEND).
+          const away = h === home ? 0 : Math.min(Math.max((d2 / radii2[h] - 1) / (FIELD_BLEND * FIELD_BLEND - 1), 0), 1);
+          const r = Math.sqrt(d2 + soft2 + holeSoft2 * away);
           const gap = Math.max(r - rs[h], 0.2 * rs[h] + 1e-4);
           const f = holes[h][3] / (gap * gap * r);
           ax += dx * f; ay += dy * f; az += dz * f;
@@ -224,7 +268,7 @@ export function createGas(random = Math.random) {
       const a = [0, 0, 0];
       for (const n of fresh) {
         if (n >= count) continue;
-        accelerate(position[n * 3], position[n * 3 + 1], position[n * 3 + 2], a);
+        accelerate(position[n * 3], position[n * 3 + 1], position[n * 3 + 2], origin[n], a);
         acceleration[n * 3] = a[0]; acceleration[n * 3 + 1] = a[1]; acceleration[n * 3 + 2] = a[2];
       }
       fresh.length = 0;
@@ -233,11 +277,12 @@ export function createGas(random = Math.random) {
         let x = position[o], y = position[o + 1], z = position[o + 2];
         let vx = velocity[o], vy = velocity[o + 1], vz = velocity[o + 2];
         let ax = acceleration[o], ay = acceleration[o + 1], az = acceleration[o + 2];
+        const home = origin[n];
         // Leapfrog (kick-drift-kick), one force evaluation a step, the holes held where they are.
         for (let step = 0; step < steps; step++) {
           vx += ax * dt * 0.5; vy += ay * dt * 0.5; vz += az * dt * 0.5;
           x += vx * dt; y += vy * dt; z += vz * dt;
-          accelerate(x, y, z, a);
+          accelerate(x, y, z, home, a);
           ax = a[0]; ay = a[1]; az = a[2];
           vx += ax * dt * 0.5; vy += ay * dt * 0.5; vz += az * dt * 0.5;
         }
@@ -271,6 +316,10 @@ export function createGas(random = Math.random) {
         n++;
       }
     },
+    // How full each hole's disk is, 0 to 1: the share of its rim still at home (1 with no gas running).
+    fullness() {
+      return [0, 1, 2].map((i) => (stocked[i] ? Math.min(1, onRim[i] / RIM_PARTICLES) : 1));
+    },
     // The particles to draw: scene-unit positions and brightness (0 for gas still inside a disk).
     drawList(sources) {
       const radii = sources.map((s) => diskRadius(s.mass, s.size));
@@ -286,7 +335,10 @@ export function createGas(random = Math.random) {
         // Fades in leaving the disk, out near the end of its life and as it falls back into a disk.
         const fadeIn = Math.min(1, age[n] / 0.15);
         const fadeOut = Math.min(1, (LIFETIME - age[n]) / (LIFETIME * 0.4));
-        const edge = Math.min(1, Math.max(0, (nearest - SWALLOW_INSIDE) / (VISIBLE_FROM - SWALLOW_INSIDE)));
+        const beyond = (nearest - VISIBLE_FROM) / (FULL_FROM - VISIBLE_FROM);
+        const edge = nearest >= VISIBLE_FROM
+          ? 0.15 + 0.85 * Math.min(1, Math.max(0, beyond)) ** 2
+          : 0.15 * Math.min(1, Math.max(0, (nearest - SWALLOW_INSIDE) / (VISIBLE_FROM - SWALLOW_INSIDE)));
         const brightness = fadeIn * fadeOut * edge;
         if (brightness <= 0.01) continue;
         drawData[out * 4] = position[o] * SCENE_SCALE;

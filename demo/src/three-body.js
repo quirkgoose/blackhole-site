@@ -3,8 +3,8 @@
 // Newtonian three-body motion, made to fit a screen and kept close to the real thing:
 // - gravity is softened only at short range (SOFTENING, a few shadow widths), so close passes sling and
 //   capture as point masses do;
-// - soft walls just outside the visible frame push a body back once it nears an edge (a force growing
-//   with the square of how far it went in), so it can reach the corners but bounces back into the photo.
+// - soft walls just inside the visible frame (in by each hole's disk) push a body back once it nears an
+//   edge, harder the further it goes and slowing it on the way out, so the whole disk stays on screen.
 //   The box has some depth (Z_BACK, Z_FRONT) and its sides follow the view's perspective; in the
 //   360-degree view it is a cube (fitFrame);
 // - a speed limit (MAX_SPEED, about half the speed of light at this scale) eases off the wildest flings;
@@ -15,8 +15,9 @@
 //   then falls in from the edge of the frame on a narrow orbit, as a hole drawn into a group does.
 // Why mergers take a while even so: a pair's inspiral time grows as the fourth power of its size (Peters
 // 1964), so a wide pair circles for minutes; narrow, eccentric orbits and close three-body passes are
-// what bring holes together. Checked over 1500 time units (16:10 frame, default zoom): with three holes a
-// merger every 30-55 s (fixed view, half-size holes) or 20 s (360-degree cube); with two, every 60-75 s.
+// what bring holes together. Checked over 1500 time units (16:10 frame, default zoom, 0.2 time units a
+// second): with three holes a merger about every 27 s (median), with two about every 40 s; no hole's
+// centre left the frame.
 //
 // Each hole carries an accretion disk; another hole passing close raises tidal spiral arms on it and
 // turns the disk's spin axis (see PRECESSION_GAIN). A hole can also be grabbed and flung. gravitySignal()
@@ -33,7 +34,7 @@ export const SCENE_SCALE = 4.2;
 // Gravity is softened inside about this distance (a quarter of a unit: a heavy hole's shadow is 0.15
 // across). Little enough that close passes are near the point-mass ones (slingshots, captures into tight
 // pairs), enough that the steps stay accurate through them.
-const SOFTENING = 0.25;
+export const SOFTENING = 0.25;
 // The box's depth in simulation units: how far behind the middle and toward the camera the walls stand.
 const Z_BACK = 5;
 const Z_FRONT = 2.5;
@@ -42,6 +43,12 @@ const Z_FRONT = 2.5;
 const CUBE_FILL = 1.0;
 const WALL_MARGIN = 0.9;
 const WALL_STRENGTH = 40;
+// Past a wall the push also grows linearly (WALL_SPRING) and a hole heading out is slowed (WALL_DAMPING per
+// time unit), so it turns back within a fraction of its disk instead of coasting off screen. Each hole's
+// walls stand in by WALL_DISK of its disk's radius, so the disk, not just the shadow, stays in frame.
+const WALL_SPRING = 12;
+const WALL_DAMPING = 1.5;
+const WALL_DISK = 0.8;
 const MAX_STEP = 0.004;
 
 // Each disk's outer radius, in its hole's own radii.
@@ -51,7 +58,7 @@ export const DISK_OUTER_RADII = 6.5;
 const TIDE_GAIN = 10;
 const MAX_TIDE = 0.85;
 // Grabbing a hole: a spring toward the pointer, damped, with a speed limit so a fling stays on screen.
-// Stiff, because the simulation runs slower than real time (0.3 time units a second in the web app):
+// Stiff, because the simulation runs slower than real time (0.2 time units a second in the web app):
 // the hole settles under the pointer in about 0.15 time units, half a second.
 const GRAB_STIFFNESS = 1500;
 const GRAB_DAMPING = 55;
@@ -211,7 +218,8 @@ export function createThreeBody(random = Math.random, count = 3) {
   // Simulation time, each hole's birth time (for the fade-in) and its disk's last merger (for the flare,
   // with the flare's strength).
   let time = 0;
-  const born = [-1e3, -1e3, -1e3];
+  // When each slot's hole appeared (the starting ones in slot order, so the last is the youngest).
+  const born = [-1e3, -1e3 + 1, -1e3 + 2];
   const flares = [{ at: -1e3, strength: 0 }, { at: -1e3, strength: 0 }, { at: -1e3, strength: 0 }];
   // Mergers so far, and the latest: { at (time), position (sim units), mass, radiated (mass) }.
   let mergers = 0;
@@ -234,6 +242,9 @@ export function createThreeBody(random = Math.random, count = 3) {
     }
   };
 
+  // The holes' drawn size, as a share of their full size (the fixed view shows them at half: setSizeScale).
+  let sizeScale = 1;
+  const schwarzschild = (i) => (LENSING_PER_MASS * m[i] * sizeScale) / SCENE_SCALE;
   const accelerations = () => {
     const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (let i = 0; i < 3; i++) {
@@ -259,14 +270,17 @@ export function createThreeBody(random = Math.random, count = 3) {
       if (!m[i]) continue;
       // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
       const perspective = lean(p[i][2]);
+      const reach = WALL_DISK * DISK_OUTER_RADII * schwarzschild(i);
+      const push = (over, outward) => -(WALL_STRENGTH * over * over + WALL_SPRING * over + WALL_DAMPING * Math.max(outward, 0));
       for (let k = 0; k < 2; k++) {
-        const over = Math.abs(p[i][k]) - (wall[k] - WALL_MARGIN) * perspective;
-        if (over > 0) a[i][k] -= Math.sign(p[i][k]) * WALL_STRENGTH * over * over;
+        const side = Math.sign(p[i][k]) || 1;
+        const over = Math.abs(p[i][k]) - Math.max((wall[k] - WALL_MARGIN) * perspective - reach, 0.3);
+        if (over > 0) a[i][k] += side * push(over, side * v[i][k]);
       }
       const front = p[i][2] - (zFront - WALL_MARGIN);
-      if (front > 0) a[i][2] -= WALL_STRENGTH * front * front;
+      if (front > 0) a[i][2] += push(front, v[i][2]);
       const back = -(zBack - WALL_MARGIN) - p[i][2];
-      if (back > 0) a[i][2] += WALL_STRENGTH * back * back;
+      if (back > 0) a[i][2] -= push(back, -v[i][2]);
     }
     for (let i = 0; i < 3; i++) {
       if ((grab && grab.index === i) || !m[i]) continue;
@@ -283,9 +297,6 @@ export function createThreeBody(random = Math.random, count = 3) {
   };
   let a = accelerations();
 
-  // The holes' drawn size, as a share of their full size (the fixed view shows them at half: setSizeScale).
-  let sizeScale = 1;
-  const schwarzschild = (i) => (LENSING_PER_MASS * m[i] * sizeScale) / SCENE_SCALE;
 
   // Holes i and j become one (in slot i); slot j gets a new hole.
   const merge = (i, j) => {
@@ -327,18 +338,23 @@ export function createThreeBody(random = Math.random, count = 3) {
       mass = SPAWN_MASS_MIN + random() * (SPAWN_MASS_MAX - SPAWN_MASS_MIN);
       if (others.every((k) => Math.abs(m[k] - mass) >= SPAWN_MASS_GAP)) break;
     }
+    // As far from the others as it can be on screen (their projected distance), near the middle's depth,
+    // just inside the walls.
     let best = null;
     let bestGap = -1;
-    for (let tries = 0; tries < 16; tries++) {
+    const reach = WALL_DISK * DISK_OUTER_RADII * ((LENSING_PER_MASS * mass * sizeScale) / SCENE_SCALE);
+    for (let tries = 0; tries < 40; tries++) {
       const angle = random() * 2 * Math.PI;
-      const depth = -0.6 * zBack + random() * 0.6 * (zBack + zFront);
+      const depth = (random() - 0.5) * 2 * Math.min(zBack, zFront);
       const perspective = lean(depth);
       const candidate = [
-        Math.cos(angle) * (wall[0] - WALL_MARGIN) * 0.85 * perspective,
-        Math.sin(angle) * (wall[1] - WALL_MARGIN) * 0.85 * perspective,
+        Math.cos(angle) * Math.max((wall[0] - WALL_MARGIN) * perspective - reach, 0.3) * 0.95,
+        Math.sin(angle) * Math.max((wall[1] - WALL_MARGIN) * perspective - reach, 0.3) * 0.95,
         depth,
       ];
-      const gap = Math.min(...others.map((k) => Math.hypot(candidate[0] - p[k][0], candidate[1] - p[k][1], candidate[2] - p[k][2])));
+      const onScreen = (q) => [q[0] / lean(q[2]), q[1] / lean(q[2])];
+      const here = onScreen(candidate);
+      const gap = others.length ? Math.min(...others.map((k) => { const there = onScreen(p[k]); return Math.hypot(here[0] - there[0], here[1] - there[1]); })) : 0;
       if (gap > bestGap) {
         bestGap = gap;
         best = candidate;
@@ -476,6 +492,24 @@ export function createThreeBody(random = Math.random, count = 3) {
     },
     // Draws the holes (shadow, disk, and where they merge) at `scale` of their full size; their masses and
     // pulls are unchanged.
+    // Keeps the holes there are and their motion: adding one brings a new hole in from as far from the
+    // others as it can be; removing one takes the oldest away.
+    setCount(count) {
+      const live = () => [0, 1, 2].filter((i) => m[i] > 0);
+      while (live().length > count) {
+        const oldest = live().reduce((x, y) => (born[y] < born[x] ? y : x));
+        m[oldest] = 0;
+        p[oldest] = [0, 0, 5000];
+        v[oldest] = [0, 0, 0];
+        born[oldest] = time;
+        if (grab && grab.index === oldest) grab = null;
+      }
+      while (live().length < count) {
+        const free = [0, 1, 2].find((i) => !(m[i] > 0));
+        spawn(free);
+      }
+      a = accelerations();
+    },
     setSizeScale(scale) {
       sizeScale = scale;
     },

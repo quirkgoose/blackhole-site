@@ -239,8 +239,20 @@ function isMediumSave() {
 function baseHoverAngles(hoverTime) {
   const p = state.autoHoverPhase;
   const yaw = p + hoverTime * 0.055 + Math.sin(hoverTime * 0.032 + p * 0.33) * 0.045;
-  const pitch = 0.04 + Math.sin(hoverTime * 0.078 + p * 0.7) * 0.34 + Math.sin(hoverTime * 0.029 - p * 0.38) * 0.08;
+  // Several holes in the 360-degree view: the camera also rises well above and dips well below their
+  // plane (up to about 60 degrees), slowly, so their arrangement in depth shows from every side.
+  const amplitude = orbitView() ? 0.9 : 0.34;
+  const pitch = 0.04 + Math.sin(hoverTime * 0.078 + p * 0.7) * amplitude + Math.sin(hoverTime * 0.029 - p * 0.38) * 0.08;
   return { yaw, pitch };
+}
+
+// The 360-degree view of several holes, where the camera circles them.
+function orbitView() {
+  return multiHole() && settings.view === 'sky';
+}
+// How far the camera may tip above or below: further when circling several holes.
+function pitchLimit() {
+  return orbitView() ? 1.15 : 0.58;
 }
 
 function alignCameraToCurrentAutoHoverStart() {
@@ -250,13 +262,13 @@ function alignCameraToCurrentAutoHoverStart() {
   state.hoverPitchOffset = 0;
   const target = baseHoverAngles(state.hoverClock);
   state.cameraYaw = target.yaw;
-  state.cameraPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : clamp(target.pitch, -0.58, 0.58);
+  state.cameraPitch = settings.hoverAngleLocked ? state.hoverLockedPitch : clamp(target.pitch, -pitchLimit(), pitchLimit());
 }
 
 function continueHoverFromCurrentView() {
   const target = baseHoverAngles(state.hoverClock);
   state.hoverFrameAnchor = [...state.manualFrameOffset];
-  state.hoverLockedPitch = clamp(state.cameraPitch, -0.58, 0.58);
+  state.hoverLockedPitch = clamp(state.cameraPitch, -pitchLimit(), pitchLimit());
   state.hoverYawOffset = state.cameraYaw - target.yaw;
   state.hoverPitchOffset = state.cameraPitch - target.pitch;
 }
@@ -323,7 +335,7 @@ function buildScene(dt) {
   if (!multiHole()) gravitySound.update(null, THREE_BODY_TIME_SCALE);
   if (settings.followPointer && !multiHole()) return buildFollowScene(dt, distance);
   if (hoverActive) {
-    const targetPitch = clamp(autoHoverPitch, -0.58, 0.58);
+    const targetPitch = clamp(autoHoverPitch, -pitchLimit(), pitchLimit());
     state.cameraYaw += (autoHoverYaw - state.cameraYaw) * smoothing;
     state.cameraPitch += (targetPitch - state.cameraPitch) * smoothing;
   }
@@ -451,7 +463,7 @@ function generateMipmaps(texture) {
 }
 
 // Simulation time units per real second.
-const THREE_BODY_TIME_SCALE = 0.3;
+const THREE_BODY_TIME_SCALE = 0.2;
 
 // `orbit`, in the 360-degree view: the camera circling the holes (the fixed view looks down -z from
 // (0, 0, THREE_BODY_CAMERA_DISTANCE)).
@@ -829,7 +841,7 @@ async function initGPU() {
   });
 
   createGasPipeline();
-  sceneUniformBuffer = device.createBuffer({ size: 320, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  sceneUniformBuffer = device.createBuffer({ size: 336, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   compositeUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   clampSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   // Slightly anisotropic, so stars stretched by lensing stay sharp along the stretch; more would bring the
@@ -873,7 +885,7 @@ function ensureSceneTextures(size) {
   state.sceneHistoryInvalidated = true;
 }
 
-const uniformData = new Float32Array(80);
+const uniformData = new Float32Array(84);
 // What the current envTex holds: the sky panorama, or (follow mode) the photo itself.
 const envLayout = { photo: false, aspect: 1, contain: false };
 function writeSceneUniforms(size, scene) {
@@ -917,6 +929,7 @@ function writeSceneUniforms(size, scene) {
     u.set([...scene.disks.diskFlareRadius, 0], 72);
   }
   u.set(scene.mergerWave || [0, 0, 0, 0], 76);
+  u.set(scene.bodies && settings.gas ? [...gas.fullness(), 1] : [1, 1, 1, 1], 80);
 
   device.queue.writeBuffer(sceneUniformBuffer, 0, u);
 }
@@ -1012,6 +1025,7 @@ skyWorker.onmessage = (event) => {
   if (error) {
     console.error(error);
     const failed = skyEntry;
+    failedBackgroundIDs.add(failed.id);
     if (shownBackgroundID) {
       // Keep the current sky and point the menu back at it; the message goes away on its own.
       showBadge(t('downloadFailed', { label: failed.label }), 5);
@@ -1483,7 +1497,7 @@ function setFollowPointer(enabled) {
 }
 
 function setHoverAngleLocked(locked) {
-  if (locked && !settings.hoverAngleLocked) state.hoverLockedPitch = clamp(state.cameraPitch, -0.58, 0.58);
+  if (locked && !settings.hoverAngleLocked) state.hoverLockedPitch = clamp(state.cameraPitch, -pitchLimit(), pitchLimit());
   settings.hoverAngleLocked = locked;
   invalidateSceneCaches();
   saveSettings();
@@ -1514,16 +1528,29 @@ function orderedBackgroundIDs() {
   return backgroundTelescopes.flatMap((t) => backgroundCatalog.filter((b) => b.telescope === t).map((b) => b.id));
 }
 
+// Photos that failed to download this session: [ and ] step over them (a failed photo would otherwise
+// send the menu back to the shown one and the next press to the same failure).
+const failedBackgroundIDs = new Set();
 function stepBackground(step) {
-  const ids = orderedBackgroundIDs();
-  const i = ids.indexOf(settings.fixedBackgroundID);
-  const current = i >= 0 ? i : step > 0 ? -1 : 0;
-  setBackground(ids[(((current + step) % ids.length) + ids.length) % ids.length]);
+  const ids = orderedBackgroundIDs().filter((id) => !failedBackgroundIDs.has(id));
+  if (!ids.length) return;
+  // From the photo last asked for, so quick presses keep going while one is still loading.
+  const from = skyEntry ? skyEntry.id : settings.fixedBackgroundID;
+  const all = orderedBackgroundIDs();
+  let i = all.indexOf(from);
+  for (let n = 0; n < all.length; n++) {
+    i = (((i + step) % all.length) + all.length) % all.length;
+    if (!failedBackgroundIDs.has(all[i])) break;
+  }
+  setBackground(all[i]);
 }
 
 function nudgeManualFrame(dx, dy) {
   // Arrow keys switch to manual control first, as NativeMetalView does.
   if (settings.autoHoverEnabled || settings.followPointer) setAutoHoverEnabled(false);
+  // Over the still photo the arrow moves the hole itself (up is up); in the sky it turns the view, so the
+  // hole goes the other way. The frame offset's +y is down on the canvas.
+  if (photoLayoutWanted()) dy = -dy;
   const next = [state.manualFrameTarget[0] + dx * 0.03, state.manualFrameTarget[1] + dy * 0.03];
   state.manualFrameTarget = [clamp(next[0], -0.45, 0.45), clamp(next[1], -0.42, 0.42)];
   invalidateSceneCaches();
@@ -1610,8 +1637,9 @@ function setHoleCount(count) {
   if (settings.holeCount === count) return;
   settings.holeCount = count;
   if (count > 1) {
-    threeBody = createThreeBody(Math.random, count);
-    gas = createGas();
+    // The holes on screen stay where they are, moving as they were: one more comes in from far off, or the
+    // oldest goes. (Back from one hole, the pair or trio left behind carries on.)
+    threeBody.setCount(count);
     if (settings.followPointer) settings.followPointer = false;
   }
   invalidateSceneCaches();
@@ -1737,7 +1765,7 @@ const CLICK_DRAG_TOLERANCE = 5;
 // BlackHoleMetalRenderer.dragCamera. `dx`/`dy` are in CSS pixels with +y up, like AppKit view points.
 function dragCamera(dx, dy) {
   state.cameraYaw -= dx * 0.0072;
-  state.cameraPitch = clamp(state.cameraPitch - dy * 0.0058, -0.72, 0.72);
+  state.cameraPitch = clamp(state.cameraPitch - dy * 0.0058, -Math.max(0.72, pitchLimit()), Math.max(0.72, pitchLimit()));
   invalidateSceneCaches();
 }
 
@@ -1811,8 +1839,9 @@ function wirePointer() {
     if (e.button !== 0 || gesture || touches.size > 1) return;
     canvas.setPointerCapture(e.pointerId);
     gesture = { id: e.pointerId, start: [e.clientX, e.clientY], last: [e.clientX, e.clientY], dragged: false };
-    // Three-body: pressing on a hole grabs it; it follows the pointer and keeps its speed when let go.
-    if (multiHole()) {
+    // Three-body, fixed view: pressing on a hole grabs it; it follows the pointer and keeps its speed when
+    // let go. In the 360-degree view a drag always turns the view.
+    if (multiHole() && settings.view === 'fixed') {
       const hole = threeBodyHoleAt(e.clientX, e.clientY);
       if (hole >= 0) {
         gesture.hole = hole;
@@ -1826,7 +1855,7 @@ function wirePointer() {
 
   canvas.addEventListener('pointermove', (e) => {
     if (!gesture && multiHole() && e.pointerType === 'mouse') {
-      canvas.classList.toggle('grabbable', threeBodyHoleAt(e.clientX, e.clientY) >= 0);
+      canvas.classList.toggle('grabbable', settings.view === 'fixed' && threeBodyHoleAt(e.clientX, e.clientY) >= 0);
     }
     if (!gesture || e.pointerId !== gesture.id) return;
     if (gesture.hole !== undefined) {
@@ -1926,7 +1955,10 @@ const shortcutKeys = {
 
 window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.target instanceof HTMLInputElement && e.key !== 'Escape') return;
+  // Typing in a text field keeps its keys; a slider or checkbox left focused does not swallow the shortcuts.
+  const typing = e.target instanceof HTMLInputElement && !['range', 'checkbox', 'radio', 'button'].includes(e.target.type);
+  if (typing && e.key !== 'Escape') return;
+  if (e.target instanceof HTMLInputElement && e.target.type === 'range' && e.key.startsWith('Arrow')) e.target.blur();
   // The typed character first, then the physical key (e.code), so the shortcuts also work while a Korean
   // (or any other) input source turns A into ㅁ.
   const key = shortcutKeys[e.key] || shortcutKeys[e.key.toLowerCase()] || e.code;

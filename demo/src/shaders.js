@@ -58,6 +58,9 @@ struct Uniforms {
   // A merger's gravitational wave crossing the photo (main.js): centre (photo screen position, as
   // photoScreenUV has it), the wavefront's radius in screen heights, and strength (0: none).
   mergerWave: vec4f,
+  // How full each three-body disk is (gas.js fullness, 1 without gas): gas stripped by a tide or blown out
+  // by a merger leaves it thinner and smaller (tides strip a disk from the outside in) until it refills.
+  diskFill: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -324,7 +327,7 @@ fn diskNoise(coord: vec3f, drift: f32) -> f32 {
 // (rho - 1)), kepler = kKeplerRate / (w sqrt(s)), w the hole's lensing mass and s its drawn size (at s,
 // rs = 0.43 m s / SCENE_SCALE simulation units), G = 1, and THREE_BODY_TIME_SCALE simulation units a
 // second (three-body.js, main.js).
-const kKeplerRate = 3.94;
+const kKeplerRate = 2.63;
 // The inner disk turns many times faster than the outer, so a pattern carried round with it would be wound
 // into ever finer rings. It is carried for kKeplerFlowPeriod seconds at most: two copies half a period
 // apart, each starting over in turn, cross-fade (a flow map).
@@ -404,7 +407,16 @@ fn webAdiskColor(pos: vec3f, viewDir: vec3f, stateIn: DiskState, outerLimit: f32
     clamp(dopplerTint * vec3f(1.14, 0.88, 0.70), vec3f(0.0), vec3f(1.7)),
     recedeMask * 0.38
   );
-  let beaming = pow(clamp(dopplerFactor, 0.52, 2.25), 2.8);
+  // Gravitational redshift: light climbing out from radius r (in the hole's radii) arrives with its
+  // frequency scaled by sqrt(1 - rs / r) (the orbital time dilation is gamma above). The inner disk dims
+  // as about g^3 (fewer, softer photons, each arriving more slowly) and its colour shifts toward red.
+  let gravity = sqrt(clamp(1.0 - 1.0 / max(sphericalCoord.x, 1.0), 0.0, 1.0));
+  dopplerTint = mix(
+    dopplerTint,
+    dopplerTint * vec3f(1.22, 0.78, 0.5),
+    clamp((1.0 - gravity) * 1.8, 0.0, 1.0)
+  );
+  let beaming = pow(clamp(dopplerFactor, 0.52, 2.25), 2.8) * gravity * gravity * gravity;
   let emissive = density * u.diskLit * abs(noiseValue) * beaming * gain;
   state.color += dopplerTint * emissive * state.alpha;
   state.alpha *= 1.0 - clamp(emissive * 0.000018, 0.0, 0.16);
@@ -684,8 +696,9 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       if (seg.inside) {
         // A merger's shock ring: the gas brightens where the ring passes, and a little everywhere.
         let ring = (length(seg.pos.xz) - flareRadii[b]) / 0.9;
-        let gain = 1.0 + flares[b] * (0.35 + 2.5 * exp(-ring * ring));
-        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter, gain, diskHalfHeight, tides[b], tideAngles[b], kKeplerRate / (max(bodies[b].w, 0.05) * sqrt(max(u.diskTideAngles.w, 0.1))));
+        let fill = clamp(u.diskFill[b], 0.0, 1.0);
+        let gain = (1.0 + flares[b] * (0.35 + 2.5 * exp(-ring * ring))) * mix(0.4, 1.0, fill);
+        disk = webAdiskColor(seg.pos, localView, disk, kThreeBodyDiskOuter * mix(0.6, 1.0, fill), gain, diskHalfHeight, tides[b], tideAngles[b], kKeplerRate / (max(bodies[b].w, 0.05) * sqrt(max(u.diskTideAngles.w, 0.1))));
       }
     }
   }
@@ -728,7 +741,12 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
     let dy = dpdy(screenUV);
     let sharp = photoFootprintDisplay(screenUV, dx, dy);
     let average = photoFootprintDisplay(vec2f(0.5), vec2f(4.0), vec2f(4.0));
-    let background = select(mix(sharp, average, winding), vec3f(0.0), trace.captured);
+    // Rays that skim the photon sphere wind round it before escaping; each such image is
+    // squeezed thinner the closer the skim, so the sky fades smoothly to black at the shadow's edge rather
+    // than cutting off between one pixel and the next (a jagged, flickering rim).
+    // (The nearest escaping rays pass at about 1.9 of the lensing mass here.)
+    let skim = smoothstep(1.85, 2.7, trace.closest);
+    let background = select(mix(sharp, average * 0.8, winding) * skim, vec3f(0.0), trace.captured);
     return vec4f(clamp(background + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
   }
   let traceStepsU = i32(u.traceSteps);
