@@ -154,7 +154,7 @@ for (const module of [waterModule, renderModule]) {
   });
 }
 
-const waterUniforms = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const waterUniforms = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 const renderUniforms = device.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 // waterBindings[k] reads height texture k and writes the other.
 const waterBindings = [0, 1].map((k) =>
@@ -269,7 +269,10 @@ window.addEventListener('resize', resize);
 resize();
 
 const FOV = 0.9; // 2 tan(half the vertical field of view)
-const waterData = new Float32Array(20);
+const waterData = new Float32Array(24);
+// Viscosity (world units^2 a second): see water-shaders.js stepWater.
+const VISCOSITY = 0.02;
+let waterStarted = false;
 const renderData = new Float32Array(76);
 const fpsLabel = document.querySelector('#fps');
 let last = performance.now();
@@ -293,6 +296,21 @@ function frame(now) {
   const origin = [target[0] - GRID_SIZE / 2, target[2] - GRID_SIZE / 2];
   waterData.set([origin[0], origin[1], GRID_SIZE, GRID, dt / steps, params.waveSpeed, params.damping, params.lift], 0);
   bodies.forEach((b, i) => waterData.set([b[0], b[1], b[2], masses[i]], 8 + i * 4));
+  // The pull's mean height over the lake (water-shaders.js eqAt), on a coarse grid.
+  let meanLift = 0;
+  const SAMPLES = 24;
+  for (let i = 0; i < SAMPLES; i++) {
+    for (let j = 0; j < SAMPLES; j++) {
+      const x = origin[0] + ((i + 0.5) / SAMPLES) * GRID_SIZE;
+      const z = origin[1] + ((j + 0.5) / SAMPLES) * GRID_SIZE;
+      bodies.forEach((b, k) => {
+        if (masses[k] > 0) meanLift += (params.lift * masses[k]) / Math.hypot(x - b[0], z - b[2], Math.max(b[1], 1));
+      });
+    }
+  }
+  meanLift /= SAMPLES * SAMPLES;
+  waterData.set([meanLift, VISCOSITY, waterStarted ? 0 : 1, 0], 20);
+  waterStarted = true;
   device.queue.writeBuffer(waterUniforms, 0, waterData);
 
   // The highest the water can stand, for the ray test (the mounds overshoot a little as they move).
@@ -322,7 +340,7 @@ function frame(now) {
   renderData.set([...disks.diskFlareRadius, 0], 56);
   renderData.set([origin[0], origin[1], GRID_SIZE, maxHeight], 60);
   renderData.set([azimuthSpan, elevationSpan, baseLod, params.ambient], 64);
-  renderData.set([params.mirror, params.glow, params.reflect, 0], 68);
+  renderData.set([params.mirror, params.glow, params.reflect, meanLift], 68);
   renderData.set([...masses, Number(new URLSearchParams(location.search).get('debug') || 0)], 72);
   device.queue.writeBuffer(renderUniforms, 0, renderData);
 

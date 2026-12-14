@@ -361,6 +361,12 @@ const photoLayoutWanted = () => settings.view === 'fixed';
 const gravitySound = createGravitySound();
 const THREE_BODY_CAMERA_DISTANCE = CAMERA_DISTANCE * 2;
 const FIXED_VIEW_HOLE_SIZE = 0.5;
+// The fixed view as through a long telephoto lens: the camera FIXED_VIEW_TELEPHOTO times farther back with
+// a field of view that much narrower, so the holes' box fills the frame as before (and they move and merge
+// as before) but near and far holes look alike in size (no wide-angle stretching toward the edges). The
+// photo lies at infinity, so seen from farther back the lensing round each hole spreads wider in
+// proportion to the hole (the Einstein radius goes as one over the square root of the distance).
+const FIXED_VIEW_TELEPHOTO = 4;
 // The 360-degree view's camera circles the holes' cube from farther back, so the cube's near face still
 // fits on screen (three-body.js CUBE_FILL).
 const THREE_BODY_ORBIT_DISTANCE = CAMERA_DISTANCE * 3;
@@ -376,7 +382,7 @@ function threeBodyFovScale() {
 // the bottom: the composite pass shows the scene texture flipped vertically.
 function threeBodyScreenPoint(position) {
   const rect = canvas.getBoundingClientRect();
-  const camera = state.threeBodyCamera || { cameraPosition: [0, 0, THREE_BODY_CAMERA_DISTANCE], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
+  const camera = state.threeBodyCamera || { cameraPosition: [0, 0, THREE_BODY_CAMERA_DISTANCE * FIXED_VIEW_TELEPHOTO], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
   const d = [0, 1, 2].map((k) => position[k] - camera.cameraPosition[k]);
   const depth = Math.max(dot3(d, camera.forward), 1e-3);
   const fov = camera.fovScale || threeBodyFovScale();
@@ -468,8 +474,8 @@ const THREE_BODY_TIME_SCALE = 0.2;
 // `orbit`, in the 360-degree view: the camera circling the holes (the fixed view looks down -z from
 // (0, 0, THREE_BODY_CAMERA_DISTANCE)).
 function buildThreeBodyScene(dt, orbit = null) {
-  const distance = orbit ? THREE_BODY_ORBIT_DISTANCE : THREE_BODY_CAMERA_DISTANCE;
-  const fovScale = threeBodyFovScale();
+  const distance = orbit ? THREE_BODY_ORBIT_DISTANCE : THREE_BODY_CAMERA_DISTANCE * FIXED_VIEW_TELEPHOTO;
+  const fovScale = threeBodyFovScale() / (orbit ? 1 : FIXED_VIEW_TELEPHOTO);
   // The fixed view draws the holes at half size (more room round them over the photo).
   threeBody.setSizeScale(orbit ? 1 : FIXED_VIEW_HOLE_SIZE);
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale, !!orbit);

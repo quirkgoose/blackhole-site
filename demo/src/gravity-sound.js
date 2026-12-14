@@ -1,10 +1,13 @@
 // The three holes' gravity at a listening point (the gravity probe's point, or the middle of the frame),
 // as a slow deep-sea voice (GravitySound.swift in the macOS app does the same with the same numbers).
 //
-// Sound is change: a pull that stays the same is silence, and the voice comes from how the pull changes
-// (three-body.js gravitySignal), moved into hearing range as LIGO's and NASA's sonifications move theirs:
-// - loudness: how fast the pull changes, |dg/dt|. A hole passing close, or a pair circling nearby, makes
-//   it swell; holes resting far away leave only a whisper, and none at all once nothing moves;
+// Sound is the pull swinging back and forth, as a sound wave or a gravitational wave is: a pull that stays
+// the same is silence, and so is one that only grows (a hole drifting steadily closer), however fast. The
+// voice comes from the swinging part of how the pull changes (three-body.js gravitySignal), moved into
+// hearing range as LIGO's and NASA's sonifications move theirs:
+// - loudness: the swing, the part of dg/dt that turns round (dg/dt less its own slow average, see
+//   SWING_FAST and SWING_SLOW). A hole passing close (the pull rises, then falls) or a pair circling nearby
+//   (it turns round and round) makes it swell; a steady approach or holes resting leave silence;
 // - pitch: the rate of that change, |dg/dt| / |g| (as a frequency: a hole circling at angular speed w
 //   gives about w / 2 pi), raised 15 octaves and squeezed toward 300 Hz so it sings between about 140
 //   and 900 Hz, where humpback song moves. A close fast pass sweeps it up, as in a chirp;
@@ -26,6 +29,13 @@ const MAX_HZ = 900;
 // run (middle of the frame) the change is 0.04 half the time and above 0.5 a twentieth of it.
 const CHANGE_KNEE = 0.04;
 const CHANGE_FULL = 0.8;
+// The swing: dg/dt smoothed over SWING_FAST, less dg/dt averaged over SWING_SLOW (time units; the sim
+// runs 0.2 a second, so 0.08 s against 7.5 s). A steady dg/dt (the pull growing or shrinking at an even
+// pace) cancels; one that turns round within a few seconds comes through. Loudness follows the swing's size
+// rising fast and falling over SWING_RELEASE time units, so a cycle's turning points do not stutter.
+const SWING_FAST = 0.015;
+const SWING_SLOW = 1.5;
+const SWING_RELEASE = 0.6;
 // Pull to brightness: (pull - PULL_LOW) / (PULL_HIGH - PULL_LOW), within [0, 1].
 const PULL_LOW = 0.25;
 const PULL_HIGH = 1.6;
@@ -48,11 +58,46 @@ export function mergerCall(mass, pitch) {
 
 export const soundMapping = { OCTAVE_SHIFT, CENTER_HZ, PITCH_SQUEEZE, MIN_HZ, MAX_HZ, CHANGE_KNEE, CHANGE_FULL, PULL_LOW, PULL_HIGH };
 
-// What to play for one gravitySignal(), `timeScale` being simulation time units per real second.
-export function soundTargets(signal, timeScale) {
+// Follows the swing in dg/dt (see SWING_FAST): feed it each frame's signal and the simulation time since
+// the last one; `level` is the swing's size.
+export function createSwing() {
+  let fast = null;
+  let slow = null;
+  let level = 0;
+  return {
+    get level() {
+      return level;
+    },
+    reset() {
+      fast = null;
+      slow = null;
+      level = 0;
+    },
+    feed(vector, dt) {
+      if (!fast) {
+        fast = [...vector];
+        slow = [...vector];
+        return level;
+      }
+      const a = 1 - Math.exp(-Math.max(dt, 0) / SWING_FAST);
+      const b = 1 - Math.exp(-Math.max(dt, 0) / SWING_SLOW);
+      for (let k = 0; k < 3; k++) {
+        fast[k] += (vector[k] - fast[k]) * a;
+        slow[k] += (vector[k] - slow[k]) * b;
+      }
+      const swing = Math.hypot(fast[0] - slow[0], fast[1] - slow[1], fast[2] - slow[2]);
+      level = swing > level ? swing : level + (swing - level) * (1 - Math.exp(-Math.max(dt, 0) / SWING_RELEASE));
+      return level;
+    },
+  };
+}
+
+// What to play for one gravitySignal(), `timeScale` being simulation time units per real second, and
+// `swing` the swing's size (createSwing).
+export function soundTargets(signal, timeScale, swing) {
   const shifted = Math.max(signal.rate * timeScale * OCTAVE_SHIFT, 1);
   const pitch = Math.min(MAX_HZ, Math.max(MIN_HZ, CENTER_HZ * (shifted / CENTER_HZ) ** PITCH_SQUEEZE));
-  const voice = Math.min(1, Math.log1p(signal.change / CHANGE_KNEE) / Math.log1p(CHANGE_FULL / CHANGE_KNEE));
+  const voice = Math.min(1, Math.log1p(swing / CHANGE_KNEE) / Math.log1p(CHANGE_FULL / CHANGE_KNEE));
   const brightness = Math.min(1, Math.max(0, (signal.pull - PULL_LOW) / (PULL_HIGH - PULL_LOW)));
   return { pitch, voice, brightness };
 }
@@ -64,6 +109,8 @@ export function createGravitySound() {
   // The last merger heard (its count) and the pitch the voice is gliding to.
   let heardMergers = null;
   let pitchNow = CENTER_HZ;
+  const swing = createSwing();
+  let lastUpdate = null;
 
   // One merger call (see CHIRP_RISE): a sine and its octave through the echo and reverb.
   function mergerCry(mass, radiated) {
@@ -206,11 +253,16 @@ export function createGravitySound() {
       if (!ctx || !wanted) return;
       const now = ctx.currentTime;
       if (!signal) {
+        swing.reset();
+        lastUpdate = null;
         nodes.voice.gain.setTargetAtTime(0, now, 1.5);
         nodes.rumble.gain.setTargetAtTime(0, now, 1.5);
         return;
       }
-      const { pitch, voice, brightness } = soundTargets(signal, timeScale);
+      const seconds = lastUpdate === null ? 0 : Math.min(now - lastUpdate, 0.25);
+      lastUpdate = now;
+      swing.feed(signal.changeVector, seconds * timeScale);
+      const { pitch, voice, brightness } = soundTargets(signal, timeScale, swing.level);
       pitchNow = pitch;
       const merger = signal.merger;
       const count = merger ? merger.count : 0;

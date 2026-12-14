@@ -579,6 +579,8 @@ export function createThreeBody(random = Math.random, count = 3) {
       return {
         pull: pullSize,
         change: changeSize,
+        // dg/dt itself, for the sound's swing (gravity-sound.js createSwing).
+        changeVector: change,
         rate: changeSize / Math.max(pullSize, 0.05) / (2 * Math.PI),
         merger: this.latestMerger(),
       };

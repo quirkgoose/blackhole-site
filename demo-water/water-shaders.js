@@ -20,13 +20,22 @@ struct W {
   params: vec4f,
   // Each hole: world position, and its mass (0: none).
   holes: array<vec4f, 3>,
+  // The pull's mean height over the lake (subtracted: see eqAt), viscosity, and 1 to start the lake at
+  // rest at its equilibrium (the first step).
+  extra: vec4f,
 };
 @group(0) @binding(0) var<uniform> w: W;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 
+// Where the water would stand at rest under the holes now (the equilibrium tide): along the potential,
+// lift * m / distance for each hole, less its mean over the lake. The lake neither gains nor loses water, so a
+// pull that grows everywhere at once cannot raise it all; only the potential's shape (higher under a hole,
+// lower away from it) moves water. (Without the mean taken off, the part that rose everywhere had no way
+// to settle: a flat offset feels no slope, so the water inside drifted away from the level at the edge and
+// a square step stood round the grid.)
 fn eqAt(xz: vec2f) -> f32 {
-  var h = 0.0;
+  var h = -w.extra.x;
   for (var b = 0; b < 3; b++) {
     let hole = w.holes[b];
     if (hole.w <= 0.0) { continue; }
@@ -45,6 +54,10 @@ fn neighbour(c: vec2i, n: i32) -> f32 {
   return textureLoad(src, k, 0).r - eqAt(cellXZ(k));
 }
 
+fn neighbourSpeed(c: vec2i, n: i32) -> f32 {
+  return textureLoad(src, clamp(c, vec2i(0), vec2i(n - 1)), 0).g;
+}
+
 @compute @workgroup_size(8, 8)
 fn stepWater(@builtin(global_invocation_id) id: vec3u) {
   let n = i32(w.grid.w);
@@ -56,8 +69,17 @@ fn stepWater(@builtin(global_invocation_id) id: vec3u) {
   let e0 = eqAt(cellXZ(c));
   let lap = (neighbour(c + vec2i(1, 0), n) + neighbour(c - vec2i(1, 0), n) + neighbour(c + vec2i(0, 1), n) +
     neighbour(c - vec2i(0, 1), n) - 4.0 * (here.r - e0)) / (dx * dx);
-  var vel = here.g + dt * (w.params.y * w.params.y * lap - w.params.z * here.g);
+  // Viscosity: damps a wave as its wavenumber squared, so ripples a few cells long die within a fraction of
+  // a second (they were left ringing and crossed into sharp, broken crests) while the long tidal swells
+  // keep going.
+  let lapSpeed = (neighbourSpeed(c + vec2i(1, 0), n) + neighbourSpeed(c - vec2i(1, 0), n) +
+    neighbourSpeed(c + vec2i(0, 1), n) + neighbourSpeed(c - vec2i(0, 1), n) - 4.0 * here.g) / (dx * dx);
+  var vel = here.g + dt * (w.params.y * w.params.y * lap - w.params.z * here.g + w.extra.y * lapSpeed);
   var eta = here.r + dt * vel;
+  if (w.extra.z > 0.5) {
+    vel = 0.0;
+    eta = e0;
+  }
   // A sponge round the edge soaks up the waves (no reflections back in) and holds the water at rest there.
   let edge = f32(min(min(c.x, n - 1 - c.x), min(c.y, n - 1 - c.y)));
   let keep = smoothstep(0.0, 32.0, edge);
@@ -332,8 +354,9 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 // ---- The lake ----
 
 // Where still water would stand under the holes (see the top of this file).
+// The equilibrium tide, as the water step's eqAt (less the mean over the lake, look.w).
 fn eqHeight(xz: vec2f) -> f32 {
-  var h = 0.0;
+  var h = -u.look.w;
   for (var b = 0; b < 3; b++) {
     let m = u.masses[b];
     if (m <= 0.0) { continue; }
@@ -415,7 +438,7 @@ fn straightToWater(pos: vec3f, dir: vec3f, footprint: f32) -> vec4f {
     return vec4f(pos, 0.0);
   }
   let top = u.grid.w;
-  let bottom = -u.ambient * 1.2 - 0.05;
+  let bottom = -u.look.w * 1.6 - u.ambient * 1.2 - 0.1;
   var a = pos;
   if (pos.y > top) {
     a = pos + dir * ((pos.y - top) / -dir.y);
