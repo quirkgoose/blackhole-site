@@ -36,8 +36,9 @@ const VISIBLE_FROM = 1.08;
 // bright ring stands apart from the disk.
 const FULL_FROM = 1.6;
 const SWALLOW_INSIDE = 0.55;
-// Time units (0.3 a second in the web app): a particle lives about 40 s on screen.
-const LIFETIME = 12;
+// Time units (0.2 a second in the web app): a particle lives about 40 s on screen (longer, and torn gas
+// fills the particle budget, so the disks could never restock).
+const LIFETIME = 8;
 // Gravity is softened a little near a hole (simulation units).
 const SOFTENING = 0.02;
 // Longest integration step (time units).

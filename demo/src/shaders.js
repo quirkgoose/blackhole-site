@@ -481,6 +481,8 @@ struct TraceResult {
   color: vec3f,
   captured: bool,
   ray: vec3f,
+  // Closest approach to the hole, in Schwarzschild radii.
+  closest: f32,
 };
 
 fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) -> TraceResult {
@@ -498,6 +500,12 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
   let farStepRadiusSq = farStepRadius * farStepRadius;
   var farStepScaled = false;
   let diskBandHeight = max(0.12, u.diskHeight * 1.65);
+  var closestSq = dot(pos, pos);
+  var escaped = false;
+  // How often the ray has crossed the disk's plane. The first crossing is the disk itself, the second the
+  // disk lensed half way round the hole; from the third on, the images are rings round the photon sphere
+  // thinner than a pixel, which the steps catch only here and there (a dashed circle in the shadow).
+  var crossings = 0;
 
   for (var i = 0; i < kMaxTraceSteps; i++) {
     if (i >= traceSteps) {
@@ -507,11 +515,21 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
     let previousPos = pos;
     let diskProbePos = pos;
     ray += accel(h2, pos);
-    if (dot(pos, pos) < kEventHorizonRadius) {
+    closestSq = min(closestSq, dot(pos, pos));
+    // Inside the photon sphere (1.5 radii) light can only fall in: a ray the steps carry back out from
+    // there would land anywhere on the photo, a speckled ring just inside the shadow's edge.
+    if (closestSq < kPhotonCapture * kPhotonCapture) {
       captured = true;
       break;
     }
     pos += ray;
+    if (previousPos.y * pos.y < 0.0) {
+      crossings += 1;
+    }
+    // Light picked up while the ray circles just outside the photon sphere draws a ring far thinner than a
+    // pixel; it fades out as the ray nears 1.5 radii.
+    let nearSoFar = sqrt(min(closestSq, dot(pos, pos)));
+    let ringGain = smoothstep(1.5, 1.65, nearSoFar) * select(1.0, smoothstep(1.7, 2.3, nearSoFar), crossings >= 2);
 
     let segmentNearDisk = dot(previousPos, previousPos) <= farStepRadiusSq || dot(pos, pos) <= farStepRadiusSq;
     if (segmentNearDisk) {
@@ -520,11 +538,11 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
       if (abs(diskProbePos.y) <= diskBandHeight &&
           radial2 <= outerRadiusSq &&
           radial2 >= kEventHorizonRadius * kEventHorizonRadius * 0.82) {
-        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0, 0.0);
+        disk = webAdiskColor(diskProbePos, viewDir, disk, u.diskOuterRadius, ringGain, u.diskHeight, 0.0, 0.0, 0.0);
       }
       let seg = closestDiskSegmentSampleLocal(previousPos, pos, outerRadius, u.diskHeight, stepSize);
       if (seg.inside) {
-        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, 1.0, u.diskHeight, 0.0, 0.0, 0.0);
+        disk = webAdiskColor(seg.pos, viewDir, disk, u.diskOuterRadius, ringGain, u.diskHeight, 0.0, 0.0, 0.0);
       }
     }
 
@@ -551,14 +569,18 @@ fn webTraceColor(startPos: vec3f, dir: vec3f, traceSteps: i32, stepSize: f32) ->
     }
 
     if (dot(pos, pos) > kTraceEscapeRadius * kTraceEscapeRadius && dot(pos, ray) > 0.0) {
+      escaped = true;
       break;
     }
   }
 
   var result: TraceResult;
   result.color = disk.color;
-  result.captured = captured;
+  // A ray still circling close in when the steps run out has no direction worth looking up: it is
+  // winding round the photon sphere, and the sky it would find is a sliver finer than a pixel.
+  result.captured = captured || (!escaped && dot(pos, pos) < 9.0);
   result.ray = ray;
+  result.closest = sqrt(closestSq);
   return result;
 }
 
@@ -794,12 +816,27 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
   var backgroundDisplay = vec3f(0.0);
   if (!result.captured) {
     if (u.photoMode > 0.5) {
-      backgroundDisplay = photoBackgroundDisplay(result.ray);
+      // As the three-body photo: a ray that skimmed the photon sphere or bent far round sees the photo
+      // squeezed into a sliver finer than a pixel, so it fades to the photo's average and, at the closest
+      // skims, to black, instead of picking unrelated spots of the photo (a mottled ring inside the rim).
+      let bend = acos(clamp(dot(normalize(result.ray), rayDir), -1.0, 1.0));
+      let winding = max(1.0 - smoothstep(1.75, 2.6, result.closest), smoothstep(0.55, 1.3, bend));
+      let average = photoFootprintDisplay(vec2f(0.5), vec2f(4.0), vec2f(4.0));
+      // Each image squeezed thinner the closer the skim: the sky dims smoothly into the shadow.
+      let skim = smoothstep(1.5, 2.4, result.closest);
+      // (Only where it shows: a ray that wound round many times can leave with a direction the photo
+      // lookup turns into NaN, and NaN times zero is still NaN.)
+      if (skim > 0.0) {
+        backgroundDisplay = mix(photoBackgroundDisplay(result.ray), average * 0.8, winding) * skim;
+      }
     } else {
       backgroundDisplay = singleBackgroundDisplay(normalize(result.ray));
     }
   }
-  let emissiveDisplay = webToneMap(result.color);
+  // A ray that escaped after circling at the photon sphere draws a ring far thinner than a pixel, caught
+  // only by some pixels (a dashed circle inside the shadow); it fades out there.
+  let rimFade = select(smoothstep(1.5, 1.65, result.closest), 1.0, result.captured);
+  let emissiveDisplay = webToneMap(result.color) * rimFade;
   return vec4f(clamp(backgroundDisplay + emissiveDisplay, vec3f(0.0), vec3f(1.0)), 1.0);
 }
 `;
