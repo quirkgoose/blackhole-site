@@ -365,11 +365,10 @@ fn ripple(xz: vec2f, k: vec2f, amplitude: f32, footprint: f32) -> f32 {
 
 fn ripples(xz: vec2f, footprint: f32) -> f32 {
   var h = 0.0;
-  h += ripple(xz, vec2f(0.62, 0.38), 0.50, footprint);
-  h += ripple(xz, vec2f(-0.55, 1.15), 0.30, footprint);
-  h += ripple(xz, vec2f(2.1, -1.3), 0.16, footprint);
-  h += ripple(xz, vec2f(-3.6, -2.9), 0.08, footprint);
-  h += ripple(xz, vec2f(6.3, 4.1), 0.035, footprint);
+  // A long, slow swell only (no fine chop: it read as a shiver across the reflection).
+  h += ripple(xz, vec2f(0.31, 0.19), 0.6, footprint);
+  h += ripple(xz, vec2f(-0.27, 0.52), 0.35, footprint);
+  h += ripple(xz, vec2f(0.9, -0.6), 0.12, footprint);
   return h * u.ambient;
 }
 
@@ -386,7 +385,9 @@ fn surfaceGap(p: vec3f, footprint: f32) -> f32 {
 }
 
 fn waterNormal(xz: vec2f, footprint: f32) -> vec3f {
-  let e = max(0.05, footprint * 0.5);
+  // At least two grid cells apart: closer, the bilinear height is flat within a cell and creased at its
+  // edges, and the normals drew a tiled pattern.
+  let e = max(u.grid.z / 256.0, footprint * 0.5); // two cells of the 512-cell grid
   let hx = waterHeightAt(xz + vec2f(e, 0.0), footprint) - waterHeightAt(xz - vec2f(e, 0.0), footprint);
   let hz = waterHeightAt(xz + vec2f(0.0, e), footprint) - waterHeightAt(xz - vec2f(0.0, e), footprint);
   return normalize(vec3f(-hx, 2.0 * e, -hz));
@@ -596,20 +597,29 @@ fn waterFragment(in: VOut) -> @location(0) vec4f {
     let sky = skyFrom(dir, 0.0);
     return vec4f(toneMap(sky.disk) + sky.display, 1.0);
   }
-  // Down: the lake, or the shore round it (dark ground, a little sky light on it).
+  // Down: the lake, and past it still water running on to the horizon (no dark shore line across the view).
+  // The water is nearly flat beside the ray, so the hit is found by fixed-point iteration from the flat
+  // level (a fixed march stepped through grazing rays in bands: a tiled grey pattern toward the far shore).
   let eye = u.camPos;
-  let level = eye + dir * (eye.y / -dir.y);
-  if (length(level.xz) > u.look.w) {
-    let haze = skyColor(vec3f(dir.x, 0.02, dir.z), 6.0) * 0.06;
-    return vec4f(vec3f(0.004, 0.005, 0.007) + haze, 1.0);
+  let down = max(-dir.y, 1e-4);
+  let level = eye + dir * (eye.y / down);
+  let open = length(level.xz) > u.look.w * 0.97;
+  var t = eye.y / down;
+  if (!open) {
+    for (var i = 0; i < 6; i++) {
+      let p = eye + dir * t;
+      t = mix(t, max((eye.y - waterHeightAt(p.xz, 1e4)) / down, 0.0), 0.7);
+    }
   }
-  var hit = straightToWater(eye, dir, 0.0);
-  if (hit.w < 0.5) {
-    hit = vec4f(level, 1.0);
-  }
+  let hit = vec4f(eye + dir * t, 1.0);
   // The pixel's footprint on the water: stretched along the view the more it grazes the surface.
   let footprint = length(hit.xyz - eye) * pixelAngle / max(abs(dir.y), 0.12);
-  let n = waterNormal(hit.xz, footprint);
+  var n = vec3f(0.0, 1.0, 0.0);
+  if (!open) {
+    n = waterNormal(hit.xz, footprint);
+  }
+  // The lake's own motion fades out toward its edge, to meet the still water beyond without a seam.
+  n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), smoothstep(0.8, 0.97, length(hit.xz) / u.look.w)));
   let mode = i32(u.origin.w);
   if (mode == 1) { return vec4f(n * 0.5 + 0.5, 1.0); }
   if (mode == 4) { return vec4f(fract(hit.y * 2.0) , footprint, 0.0, 1.0); }

@@ -31,15 +31,17 @@ const MAX_WATER_STEP = 0.004;
 // last SLOW time units (a steady pull tips nothing the water has not long settled to), relative to its
 // size, times params.tide (rise per unit of lake per unit of relative change).
 const SLOW = 2;
+const TILT_SMOOTHING = 0.6;
+const MAX_SLOPE = 0.008;
 
 const params = {
   holes: 3,
-  tide: 0.3, // the lake's slope per unit of relative change in the pull
+  tide: 0.15, // the lake's slope per unit of relative change in the pull
   waveSpeed: 18, // lake units a second
-  damping: 0.12,
-  ambient: 0.03, // wind-wave height
+  damping: 0.35,
+  ambient: 0.02, // swell height
   mirror: 0.12, // reflectance straight on (real water 0.02)
-  reflect: 2.2, // reflected light's brightness (1: physical)
+  reflect: 0.9, // reflected light's brightness (1: physical)
   glow: 1.2, // disk light on the water
   renderScale: 0.75,
   speed: 1,
@@ -210,12 +212,15 @@ function setHoleCount(count) {
 
 // ---- Camera: stands on the shore; drag to look round, wheel to zoom ----
 
-// Facing -z (toward the holes), a little below them so the lake shows. One standing on the ground can look
-// up and down only so far: never straight up or straight down onto the water.
-const camera = { yaw: 0, pitch: PLANET_ELEVATION - 0.16, fov: 0.9 };
+// A fixed view facing -z (toward the holes), a little up from the horizon, about a sixth of the way round
+// the sky (60 degrees across on a wide window). The planet rocks on its spin: the view turns SWAY either way
+// and back once every SWAY_PERIOD seconds. The wheel zooms.
+const SWAY = 0.32;
+const SWAY_PERIOD = 70;
+const camera = { yaw: 0, pitch: 0.12, fov: 0.68 };
 const eye = [0, EYE_HEIGHT, LAKE_RADIUS - EYE_FROM_SHORE];
 function cameraBasis() {
-  camera.pitch = Math.min(Math.max(camera.pitch, -0.55), 0.9);
+  camera.yaw = SWAY * Math.sin((2 * Math.PI * performance.now()) / 1000 / SWAY_PERIOD);
   const cp = Math.cos(camera.pitch);
   const forward = [-Math.sin(camera.yaw) * cp, Math.sin(camera.pitch), -Math.cos(camera.yaw) * cp];
   const right = normalize(cross(forward, [0, 1, 0]));
@@ -230,18 +235,6 @@ function normalize(v) {
   return v.map((x) => x / l);
 }
 
-let dragging = null;
-canvas.addEventListener('pointerdown', (event) => {
-  dragging = { x: event.clientX, y: event.clientY };
-  canvas.setPointerCapture(event.pointerId);
-});
-canvas.addEventListener('pointermove', (event) => {
-  if (!dragging) return;
-  camera.yaw -= (event.clientX - dragging.x) * 0.004 * camera.fov;
-  camera.pitch += (event.clientY - dragging.y) * 0.004 * camera.fov;
-  dragging = { x: event.clientX, y: event.clientY };
-});
-canvas.addEventListener('pointerup', () => (dragging = null));
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
   camera.fov = Math.min(Math.max(camera.fov * Math.exp(event.deltaY * 0.001), 0.3), 1.4);
@@ -327,7 +320,12 @@ function frame(now) {
   slowPull = [slowPull[0] + (pull[0] - slowPull[0]) * blend, slowPull[1] + (pull[2] - slowPull[1]) * blend, slowPull[2] + (size - slowPull[2]) * blend];
   const scale = params.tide / Math.max(slowPull[2], 1e-6);
   // Water stands higher where the pull points (the slope rises toward it).
-  const tilt = [(pull[0] - slowPull[0]) * scale, (pull[2] - slowPull[1]) * scale];
+  // Followed smoothly and capped: a sudden change (a merger, a hole swinging past) set the lake rocking.
+  let target = [(pull[0] - slowPull[0]) * scale, (pull[2] - slowPull[1]) * scale];
+  const targetSize = Math.hypot(...target);
+  if (targetSize > MAX_SLOPE) target = target.map((x) => (x * MAX_SLOPE) / targetSize);
+  const follow = 1 - Math.exp(-simDt / TILT_SMOOTHING);
+  const tilt = [lastTilt[0] + (target[0] - lastTilt[0]) * follow, lastTilt[1] + (target[1] - lastTilt[1]) * follow];
   lastTilt = tilt;
 
   // Water steps.

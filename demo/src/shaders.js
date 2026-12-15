@@ -754,7 +754,9 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
     // on a mirrored copy far off the screen, and its neighbours on other copies, a mosaic ring round each
     // shadow. It fades to the average too.
     let bend = acos(clamp(dot(normalize(trace.direction), rayDir), -1.0, 1.0));
-    let winding = max(1.0 - smoothstep(1.6, 2.4, trace.closest), smoothstep(0.55, 1.3, bend));
+    // (Only a sliver at the shadow's edge: lensing keeps the sky's brightness and the mip footprint already
+    // averages what a pixel sees; a wider fade was a dim grey band between the disk and the shadow.)
+    let winding = max(1.0 - smoothstep(1.6, 2.0, trace.closest), smoothstep(0.55, 1.3, bend));
     let dx = dpdx(screenUV);
     let dy = dpdy(screenUV);
     let sharp = photoFootprintDisplay(screenUV, dx, dy);
@@ -763,8 +765,8 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
     // squeezed thinner the closer the skim, so the sky fades smoothly to black at the shadow's edge rather
     // than cutting off between one pixel and the next (a jagged, flickering rim).
     // (The nearest escaping rays pass at about 1.9 of the lensing mass here.)
-    let skim = smoothstep(1.85, 2.7, trace.closest);
-    let background = select(mix(sharp, average * 0.8, winding) * skim, vec3f(0.0), trace.captured);
+    let skim = smoothstep(1.5, 1.95, trace.closest);
+    let background = select(mix(sharp, average, winding) * skim, vec3f(0.0), trace.captured);
     return vec4f(clamp(background + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
   }
   let traceStepsU = i32(u.traceSteps);
