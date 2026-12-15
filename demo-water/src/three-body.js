@@ -3,10 +3,11 @@
 // Newtonian three-body motion, made to fit a screen and kept close to the real thing:
 // - gravity is softened only at short range (SOFTENING, a few shadow widths), so close passes sling and
 //   capture as point masses do;
-// - soft walls just inside the visible frame (in by each hole's disk) push a body back once it nears an
-//   edge, harder the further it goes and slowing it on the way out, so the whole disk stays on screen.
-//   The box has some depth (Z_BACK, Z_FRONT) and its sides follow the view's perspective; in the
-//   360-degree view it is a cube (fitFrame);
+// - the walls of a box just inside the visible frame (in by each hole's disk) are mirrors: a hole that
+//   reaches one bounces straight back, its speed along the wall unchanged and none lost, so the whole disk
+//   stays on screen. The box has some depth (Z_BACK, Z_FRONT) and its sides follow the view's perspective;
+//   in the 360-degree view it is a cube (fitFrame). Gas is not held in: it passes through and is gone
+//   (gas.js);
 // - a speed limit (MAX_SPEED, about half the speed of light at this scale) eases off the wildest flings;
 // - a close pair loses orbital energy to gravitational waves at the quadrupole formula's rate
 //   (INSPIRAL_GAIN), so a near pass can capture it into a binary that spirals in and merges when their
@@ -41,21 +42,21 @@ const Z_FRONT = 2.5;
 // The 360-degree view's cube, as a share of the frame's half height at the middle (main.js puts the camera
 // far enough back that its nearest face still fits on screen).
 const CUBE_FILL = 1.0;
+// A new hole comes in this far inside the walls.
 const WALL_MARGIN = 0.9;
-const WALL_STRENGTH = 40;
-// Past a wall the push also grows linearly (WALL_SPRING) and a hole heading out is slowed (WALL_DAMPING per
-// time unit), so it turns back within a fraction of its disk instead of coasting off screen. Each hole's
-// walls stand in by WALL_DISK of its disk's radius, so the disk, not just the shadow, stays in frame.
-const WALL_SPRING = 12;
-const WALL_DAMPING = 1.5;
+// The mirrors stand WALL_INSET inside the frame's box, and in by WALL_DISK of each hole's disk radius (a
+// hole's centre bounces there), so the disk, not just the shadow, stays in frame.
+const WALL_INSET = 0.45;
 const WALL_DISK = 0.8;
 const MAX_STEP = 0.004;
 
-// Each disk's outer radius, in its hole's own radii.
-export const DISK_OUTER_RADII = 6.5;
+// Each disk's outer radius, in its hole's own radii (Schwarzschild radii). A real disk reaches hundreds to
+// thousands of them, but its light comes mostly from the inner few tens (the brightness falls as r^-3 from
+// the innermost stable orbit at 3); 10 shows that bright part.
+export const DISK_OUTER_RADII = 10;
 // Tidal spiral arms on a disk: strength = TIDE_GAIN * (other mass / own mass) * (disk radius / distance)^3
 // for the hole with the strongest tide, up to MAX_TIDE.
-const TIDE_GAIN = 10;
+const TIDE_GAIN = 4;
 const MAX_TIDE = 0.85;
 // Grabbing a hole: a spring toward the pointer, damped, with a speed limit so a fling stays on screen.
 // Stiff, because the simulation runs slower than real time (0.2 time units a second in the web app):
@@ -102,6 +103,10 @@ const SPAWN_MASS_MIN = 0.35;
 const SPAWN_MASS_MAX = 1.0;
 const SPAWN_MASS_GAP = 0.15;
 const SPAWN_FADE = 0.6;
+// A merger is drawn over MERGE_EASE time units: the remnant slides from the heavier hole's place to the
+// pair's centre of mass, grows to its new size and its disk turns to the new axis, while the swallowed hole
+// shrinks into it; the new hole comes in after. Done at once, each was a jump on screen.
+const MERGE_EASE = 0.3;
 // Its speed: across, and toward the others, as fractions of the circular-orbit speed there. A hole falling
 // into a group comes in on a narrow orbit; a pair on one passes close each time round, and loses energy to
 // gravitational waves there (Peters 1964: the inspiral is (1 - e^2)^3.5 times as long for eccentricity e
@@ -162,6 +167,22 @@ function worldToDisk(v, orientation) {
 // the z turn, then the x turn.
 const startOrientations = () =>
   DISK_TILTS.map(([tx, tz]) => quatMultiply(quatAxisAngle([1, 0, 0], -tx), quatAxisAngle([0, 0, 1], -tz)));
+
+// From quaternion a to b by t (0 to 1), the short way round.
+function quatSlerp(a, b, t) {
+  let cosine = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  const to = cosine < 0 ? b.map((x) => -x) : b;
+  cosine = Math.abs(cosine);
+  if (cosine > 0.9995) {
+    const q = a.map((x, k) => x + (to[k] - x) * t);
+    const length = Math.hypot(...q);
+    return q.map((x) => x / length);
+  }
+  const angle = Math.acos(cosine);
+  const wa = Math.sin((1 - t) * angle) / Math.sin(angle);
+  const wb = Math.sin(t * angle) / Math.sin(angle);
+  return a.map((x, k) => wa * x + wb * to[k]);
+}
 
 // The axis-to-axis turn from +y to unit vector n, as a quaternion.
 function quatFromUp(n) {
@@ -268,21 +289,7 @@ export function createThreeBody(random = Math.random, count = 3) {
     }
     for (let i = 0; i < 3; i++) {
       if (!m[i]) continue;
-      // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
-      const perspective = lean(p[i][2]);
-      const reach = WALL_DISK * DISK_OUTER_RADII * schwarzschild(i);
-      const push = (over, outward) => -(WALL_STRENGTH * over * over + WALL_SPRING * over + WALL_DAMPING * Math.max(outward, 0));
-      for (let k = 0; k < 2; k++) {
-        const side = Math.sign(p[i][k]) || 1;
-        const over = Math.abs(p[i][k]) - Math.max((wall[k] - WALL_MARGIN) * perspective - reach, 0.3);
-        if (over > 0) a[i][k] += side * push(over, side * v[i][k]);
-      }
-      const front = p[i][2] - (zFront - WALL_MARGIN);
-      if (front > 0) a[i][2] += push(front, v[i][2]);
-      const back = -(zBack - WALL_MARGIN) - p[i][2];
-      if (back > 0) a[i][2] -= push(back, -v[i][2]);
-    }
-    for (let i = 0; i < 3; i++) {
+
       if ((grab && grab.index === i) || !m[i]) continue;
       const speed = Math.hypot(...v[i]);
       if (speed > MAX_SPEED) {
@@ -297,9 +304,65 @@ export function createThreeBody(random = Math.random, count = 3) {
   };
   let a = accelerations();
 
+  // Each hole's total change of velocity from bouncing off the walls so far (gas.js carries its disk's gas
+  // along with it).
+  const bounced = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  // The mirrors: a hole past one, heading out, turns back (its velocity across the wall reversed) and is put
+  // back inside by as much as it overshot. One far outside (the frame just shrank) only turns, and comes back.
+  const bounce = (i, k, low, high) => {
+    for (const [limit, outward] of [[high, 1], [low, -1]]) {
+      const over = outward * (p[i][k] - limit);
+      if (over <= 0) continue;
+      if (outward * v[i][k] > 0) {
+        bounced[i][k] -= 2 * v[i][k];
+        v[i][k] = -v[i][k];
+      }
+      if (over < 0.05) p[i][k] = limit - outward * over;
+    }
+  };
+  const reflect = () => {
+    for (let i = 0; i < 3; i++) {
+      if (!m[i] || (grab && grab.index === i)) continue;
+      // The sides follow the view: at depth z they stand (camera distance - z) / camera distance as far out.
+      const perspective = lean(p[i][2]);
+      const reach = WALL_DISK * DISK_OUTER_RADII * schwarzschild(i);
+      for (let k = 0; k < 2; k++) {
+        const limit = Math.max((wall[k] - WALL_INSET) * perspective - reach, 0.3);
+        bounce(i, k, -limit, limit);
+      }
+      // The cube is seen from any side, so its front and back stand in by the disk too.
+      const depthReach = perspectiveGain ? 0 : reach;
+      bounce(i, 2, -Math.max(zBack - WALL_INSET - depthReach, 0.3), Math.max(zFront - WALL_INSET - depthReach, 0.3));
+    }
+  };
+  // How far a point (simulation units) is inside the frame's box (negative: outside).
+  const wallGap = (x, y, z) => {
+    const perspective = lean(z);
+    return Math.min(wall[0] * perspective - Math.abs(x), wall[1] * perspective - Math.abs(y), zFront - z, z + zBack);
+  };
+
+  // The merger being drawn (MERGE_EASE): slots i (the remnant) and j (swallowed, empty until the new hole
+  // comes), when, where each hole was from the remnant, their masses, and the remnant disk's turn.
+  let ease = null;
+  // Holes wanted (setCount).
+  let wanted = count;
+  const smooth = (x) => {
+    const t = Math.min(1, Math.max(0, x));
+    return t * t * (3 - 2 * t);
+  };
+  const easeAmount = () => (ease ? smooth((time - ease.at) / MERGE_EASE) : 1);
+  const finishEase = () => {
+    if (!ease) return;
+    orientations[ease.i] = ease.to;
+    const j = ease.j;
+    ease = null;
+    if (!(m[j] > 0) && [0, 1, 2].filter((k) => m[k] > 0).length < wanted) spawn(j);
+  };
+
 
   // Holes i and j become one (in slot i); slot j gets a new hole.
   const merge = (i, j) => {
+    finishEase();
     const mass = m[i] + m[j];
     const eta = (m[i] * m[j]) / (mass * mass);
     const radiated = mass * RADIATED_EQUAL * (4 * eta) ** 2;
@@ -318,7 +381,17 @@ export function createThreeBody(random = Math.random, count = 3) {
     const axes = [quatRotate(orientations[i], [0, 1, 0]), quatRotate(orientations[j], [0, 1, 0])];
     let axis = [0, 1, 2].map((k) => 2 * orbit[k] + (m[i] * axes[0][k] + m[j] * axes[1][k]) / mass);
     if (Math.hypot(...axis) < 1e-3) axis = axes[0];
-    orientations[i] = quatFromUp(normalize(axis));
+    ease = {
+      i,
+      j,
+      at: time,
+      offsetI: [0, 1, 2].map((k) => p[i][k] - position[k]),
+      offsetJ: [0, 1, 2].map((k) => p[j][k] - position[k]),
+      massI: m[i],
+      massJ: m[j],
+      from: orientations[i],
+      to: quatFromUp(normalize(axis)),
+    };
     m[i] = remnant;
     p[i] = position;
     v[i] = velocity.map((x, k) => x + sign * kickSpeed * along[k]);
@@ -326,7 +399,10 @@ export function createThreeBody(random = Math.random, count = 3) {
     mergers += 1;
     lastMerger = { at: time, position, mass: remnant, radiated, capped: mass - radiated - remnant };
     if (grab && (grab.index === i || grab.index === j)) grab = null;
-    spawn(j);
+    // Slot j is empty while the merger is drawn; the new hole comes in after (finishEase).
+    m[j] = 0;
+    p[j] = [0, 0, 5000];
+    v[j] = [0, 0, 0];
   };
 
   // A new hole in slot j: a mass unlike the others', near the edge of the frame where it is farthest from
@@ -465,8 +541,18 @@ export function createThreeBody(random = Math.random, count = 3) {
         }
         a = accelerations();
         for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) v[i][k] += 0.5 * dt * a[i][k];
+        reflect();
         precess(dt);
         time += dt;
+        if (ease) {
+          // The remnant's disk turns to its new axis as the merger is drawn (precession waits).
+          const e = easeAmount();
+          orientations[ease.i] = quatSlerp(ease.from, ease.to, e);
+          if (e >= 1) {
+            finishEase();
+            a = accelerations();
+          }
+        }
         if (mergeTouching()) a = accelerations();
         if (grab) {
           const speed = Math.hypot(...v[grab.index]);
@@ -477,10 +563,18 @@ export function createThreeBody(random = Math.random, count = 3) {
     // Each hole as [x, y, z, lensing mass] in scene units, for the shader. A new hole grows in. An empty
     // slot is put far behind the camera with no mass, where it bends no ray the camera sees.
     sceneBodies() {
+      const e = easeAmount();
       return p.map((q, i) => {
+        if (ease && (i === ease.i || i === ease.j)) {
+          // The merger being drawn: both slide into the remnant's place, the remnant growing to its new
+          // mass and the swallowed hole shrinking away.
+          const offset = i === ease.i ? ease.offsetI : ease.offsetJ;
+          const mass = i === ease.i ? ease.massI + (m[i] - ease.massI) * e : ease.massJ * (1 - e);
+          const at = p[ease.i].map((x, k) => (x + offset[k] * (1 - e)) * SCENE_SCALE);
+          return [...at, mass > 1e-4 ? LENSING_PER_MASS * mass * sizeScale : 0];
+        }
         if (!m[i]) return [0, 0, 5000, 0];
-        const fade = Math.min(1, Math.max(0, (time - born[i]) / SPAWN_FADE));
-        const grow = fade * fade * (3 - 2 * fade);
+        const grow = smooth((time - born[i]) / SPAWN_FADE);
         return [q[0] * SCENE_SCALE, q[1] * SCENE_SCALE, q[2] * SCENE_SCALE, LENSING_PER_MASS * m[i] * sizeScale * Math.max(grow, 0.02)];
       });
     },
@@ -488,13 +582,19 @@ export function createThreeBody(random = Math.random, count = 3) {
     // What the gas around the holes needs (gas.js): each hole's position and velocity (simulation units),
     // mass, disk orientation, and when it was born (a new time is a new hole in that slot).
     gasSources() {
-      return [0, 1, 2].map((i) => ({ position: p[i], velocity: v[i], mass: m[i], orientation: orientations[i], born: born[i], size: sizeScale }));
+      return [0, 1, 2].map((i) => ({ position: p[i], velocity: v[i], mass: m[i], orientation: orientations[i], born: born[i], size: sizeScale, bounced: bounced[i] }));
+    },
+    // How far a point (simulation units) is inside the frame's box; gas outside it is gone (gas.js).
+    wallGap(x, y, z) {
+      return wallGap(x, y, z);
     },
     // Draws the holes (shadow, disk, and where they merge) at `scale` of their full size; their masses and
     // pulls are unchanged.
     // Keeps the holes there are and their motion: adding one brings a new hole in from as far from the
     // others as it can be; removing one takes the oldest away.
     setCount(count) {
+      finishEase();
+      wanted = count;
       const live = () => [0, 1, 2].filter((i) => m[i] > 0);
       while (live().length > count) {
         const oldest = live().reduce((x, y) => (born[y] < born[x] ? y : x));

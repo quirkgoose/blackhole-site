@@ -1,61 +1,63 @@
-// Shaders for the water prototype (water.html): black holes over a lake that mirrors the photo sky.
+// Shaders for the water prototype (water/index.html): a lake on a small planet, and above it the sky of a
+// universe where black holes roam (src/three-body.js), far off. The lake mirrors that sky.
 //
-// The lake's surface rises under each hole. The surface of still water follows its gravity's
-// equipotential, and a hole of mass m at height h above it adds a potential m / sqrt(r^2 + h^2) at
-// horizontal distance r. So the water stands higher by about lift * m / sqrt(r^2 + h^2): a low hole
-// raises a tall, narrow mound and a high one a low, broad swell. The surface does not jump to that shape.
-// It follows it as shallow-water waves do,
+// The planet is tiny next to the holes' distance, so the lake sits at a single point of their field. It
+// does not rise under them; what reaches it is the field's change. A planet falls freely with the pull,
+// so the water feels only the part that is not the same across it, and over a lake that is a slope:
+// still water stands level to the local gravity it feels, and a pull that changes sideways tips that
+// level. water.js measures the holes' pull at the planet and turns its sideways change (the change, less
+// its slow average: a steady pull tips nothing it has not long settled to) into the slope the lake would
+// settle to, eqAt. The lake follows it as shallow water does:
 //   d2 eta / dt2 = c^2 laplacian(eta - eta_eq) - damping * d eta / dt,
-// so a hole moving faster than the waves leaves a V-shaped wake, and one rising or dropping sends out rings.
+// with no flow through the shore. A uniform slope moves no water in the open (its laplacian is 0): it
+// pushes water against one shore and draws it from the other, and the lake sloshes back and forth (a
+// seiche, as wind and pressure set lakes rocking on Earth), with rings of smaller waves from the shore.
 //
-// The ray tracing and disk shading are the web app's three-body path (src/shaders.js threeBodyColor and
-// webAdiskColor). Here a ray that meets the water is reflected about the surface normal (Fresnel weighted)
-// and traced on, so the mirrored sky and the holes' mirror images are lensed as well.
+// Rays from the eye that head down meet the lake (or the dark shore round it) and are reflected about the
+// surface's normal, Fresnel weighted; every ray up, from the eye or off the water, goes out into the sky
+// from the planet and is traced past the holes as the web app's three-body path (src/shaders.js
+// threeBodyColor, webAdiskColor). The lake is too small to be seen from the holes' side: no traced ray
+// comes back to it.
 
 export const waterShader = /* wgsl */ `
 struct W {
-  // Grid's min corner (world x, z), its size L (world units), and cells along a side.
+  // Grid's min corner (x, z), its size L, and cells along a side.
   grid: vec4f,
-  // Step (s), wave speed c, damping, lift.
+  // Step (s), wave speed c, damping, viscosity.
   params: vec4f,
-  // Each hole: world position, and its mass (0: none).
-  holes: array<vec4f, 3>,
-  // The pull's mean height over the lake (subtracted: see eqAt), viscosity, and 1 to start the lake at
-  // rest at its equilibrium (the first step).
-  extra: vec4f,
+  // The slope still water would stand at (rise per unit along x and z), and the lake's centre (x, z).
+  tilt: vec4f,
+  // The lake's radius, 1 to start it at rest at its equilibrium (the first step), unused, unused.
+  lake: vec4f,
 };
 @group(0) @binding(0) var<uniform> w: W;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 
-// Where the water would stand at rest under the holes now (the equilibrium tide): along the potential,
-// lift * m / distance for each hole, less its mean over the lake. The lake neither gains nor loses water, so a
-// pull that grows everywhere at once cannot raise it all; only the potential's shape (higher under a hole,
-// lower away from it) moves water. (Without the mean taken off, the part that rose everywhere had no way
-// to settle: a flat offset feels no slope, so the water inside drifted away from the level at the edge and
-// a square step stood round the grid.)
+// Where the water would stand at rest now: level to the gravity it feels, tipped by the holes' changing
+// pull (see the top of this file). Measured from the lake's middle, so the lake keeps its volume.
 fn eqAt(xz: vec2f) -> f32 {
-  var h = -w.extra.x;
-  for (var b = 0; b < 3; b++) {
-    let hole = w.holes[b];
-    if (hole.w <= 0.0) { continue; }
-    let d = xz - hole.xz;
-    h += w.params.w * hole.w * inverseSqrt(dot(d, d) + max(hole.y, 1.0) * max(hole.y, 1.0));
-  }
-  return h;
+  return dot(w.tilt.xy, xz - w.tilt.zw);
 }
 
 fn cellXZ(c: vec2i) -> vec2f {
   return w.grid.xy + (vec2f(c) + 0.5) * (w.grid.z / w.grid.w);
 }
 
-fn neighbour(c: vec2i, n: i32) -> f32 {
-  let k = clamp(c, vec2i(0), vec2i(n - 1));
+fn inLake(c: vec2i) -> bool {
+  let n = i32(w.grid.w);
+  if (any(c < vec2i(0)) || any(c >= vec2i(n))) { return false; }
+  return distance(cellXZ(c), w.tilt.zw) < w.lake.x;
+}
+
+// A cell across the shore stands in as the cell itself: no water flows through the shore (it reflects).
+fn offset(c: vec2i, here: vec2i) -> f32 {
+  let k = select(here, c, inLake(c));
   return textureLoad(src, k, 0).r - eqAt(cellXZ(k));
 }
 
-fn neighbourSpeed(c: vec2i, n: i32) -> f32 {
-  return textureLoad(src, clamp(c, vec2i(0), vec2i(n - 1)), 0).g;
+fn speed(c: vec2i, here: vec2i) -> f32 {
+  return textureLoad(src, select(here, c, inLake(c)), 0).g;
 }
 
 @compute @workgroup_size(8, 8)
@@ -63,28 +65,26 @@ fn stepWater(@builtin(global_invocation_id) id: vec3u) {
   let n = i32(w.grid.w);
   let c = vec2i(id.xy);
   if (c.x >= n || c.y >= n) { return; }
+  let e0 = eqAt(cellXZ(c));
+  if (!inLake(c)) {
+    textureStore(dst, c, vec4f(e0, 0.0, e0, 1.0));
+    return;
+  }
   let dx = w.grid.z / w.grid.w;
   let dt = w.params.x;
   let here = textureLoad(src, c, 0);
-  let e0 = eqAt(cellXZ(c));
-  let lap = (neighbour(c + vec2i(1, 0), n) + neighbour(c - vec2i(1, 0), n) + neighbour(c + vec2i(0, 1), n) +
-    neighbour(c - vec2i(0, 1), n) - 4.0 * (here.r - e0)) / (dx * dx);
+  let lap = (offset(c + vec2i(1, 0), c) + offset(c - vec2i(1, 0), c) + offset(c + vec2i(0, 1), c) +
+    offset(c - vec2i(0, 1), c) - 4.0 * (here.r - e0)) / (dx * dx);
   // Viscosity: damps a wave as its wavenumber squared, so ripples a few cells long die within a fraction of
-  // a second (they were left ringing and crossed into sharp, broken crests) while the long tidal swells
-  // keep going.
-  let lapSpeed = (neighbourSpeed(c + vec2i(1, 0), n) + neighbourSpeed(c - vec2i(1, 0), n) +
-    neighbourSpeed(c + vec2i(0, 1), n) + neighbourSpeed(c - vec2i(0, 1), n) - 4.0 * here.g) / (dx * dx);
-  var vel = here.g + dt * (w.params.y * w.params.y * lap - w.params.z * here.g + w.extra.y * lapSpeed);
+  // a second while the long sloshing keeps going.
+  let lapSpeed = (speed(c + vec2i(1, 0), c) + speed(c - vec2i(1, 0), c) + speed(c + vec2i(0, 1), c) +
+    speed(c - vec2i(0, 1), c) - 4.0 * here.g) / (dx * dx);
+  var vel = here.g + dt * (w.params.y * w.params.y * lap - w.params.z * here.g + w.params.w * lapSpeed);
   var eta = here.r + dt * vel;
-  if (w.extra.z > 0.5) {
+  if (w.lake.y > 0.5) {
     vel = 0.0;
     eta = e0;
   }
-  // A sponge round the edge soaks up the waves (no reflections back in) and holds the water at rest there.
-  let edge = f32(min(min(c.x, n - 1 - c.x), min(c.y, n - 1 - c.y)));
-  let keep = smoothstep(0.0, 32.0, edge);
-  vel *= mix(0.9, 1.0, keep);
-  eta = mix(e0, eta, mix(0.92, 1.0, keep));
   textureStore(dst, c, vec4f(eta, vel, e0, 1.0));
 }
 `;
@@ -94,10 +94,11 @@ struct U {
   resolution: vec2f,
   time: f32,
   fov: f32,
+  // The eye, in the lake's frame (the water level at y = 0).
   camPos: vec3f,
   aspect: f32,
   forward: vec3f,
-  lift: f32,
+  unused: f32,
   right: vec3f,
   ambient: f32,
   up: vec3f,
@@ -115,10 +116,10 @@ struct U {
   // Photo sky: azimuth span, elevation span (radians), base mip level, water roughness blur.
   sky: vec4f,
   // Water: reflectance straight on (F0; 0.02 for real water), disk light on the water, reflection
-  // brightness (1: physical), unused.
+  // brightness (1: physical), the lake's radius (its middle at x = z = 0).
   look: vec4f,
-  // Each hole's mass as the water feels it (0: none).
-  masses: vec4f,
+  // The planet, where every ray into the sky starts (the holes' frame, scene units), and a debug view.
+  origin: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -133,14 +134,14 @@ const kEventHorizonRadius = 1.0;
 const kMaxTraceSteps = 420;
 const kThreeBodyTailRadii = 60.0;
 const kPhotonCapture = 1.45;
-const kThreeBodyDiskOuter = 6.5;
+const kThreeBodyDiskOuter = 10.0;
 const kKeplerRate = 2.63;
 const kKeplerFlowPeriod = 3.0;
 const kTidePitch = 2.5;
 // The app's disk look (main.js DISK).
 const kDiskHeight = 0.83;
 const kDiskInnerRadius = 3.3;
-const kDiskOuterRadius = 10.5;
+const kDiskOuterRadius = 15.0;
 const kDiskLit = 0.39;
 const kDiskDensityV = 4.6;
 const kDiskDensityH = 4.1;
@@ -353,20 +354,6 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 
 // ---- The lake ----
 
-// Where still water would stand under the holes (see the top of this file).
-// The equilibrium tide, as the water step's eqAt (less the mean over the lake, look.w).
-fn eqHeight(xz: vec2f) -> f32 {
-  var h = -u.look.w;
-  for (var b = 0; b < 3; b++) {
-    let m = u.masses[b];
-    if (m <= 0.0) { continue; }
-    let d = xz - u.bodies[b].xz;
-    let height = max(u.bodies[b].y, 1.0);
-    h += u.lift * m * inverseSqrt(dot(d, d) + height * height);
-  }
-  return h;
-}
-
 // Small wind waves on top: a few deep-water trains (speed sqrt(g / k), g = 9.8 world units / s^2). A
 // train finer than the pixel's footprint on the water (world units) is faded out, not left to alias into
 // glitter.
@@ -387,13 +374,8 @@ fn ripples(xz: vec2f, footprint: f32) -> f32 {
 }
 
 fn waterHeightAt(xz: vec2f, footprint: f32) -> f32 {
-  let uv = (xz - u.grid.xy) / u.grid.z;
-  var h = eqHeight(xz);
-  if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0))) {
-    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    h = mix(h, textureSampleLevel(heightTex, clampSampler, uv, 0.0).r, smoothstep(0.0, 0.05, edge));
-  }
-  return h + ripples(xz, footprint);
+  let uv = clamp((xz - u.grid.xy) / u.grid.z, vec2f(0.0), vec2f(1.0));
+  return textureSampleLevel(heightTex, clampSampler, uv, 0.0).r + ripples(xz, footprint);
 }
 
 // Rays meet the smooth surface (the mounds and their waves); the wind ripples only tilt its normal. A
@@ -438,7 +420,7 @@ fn straightToWater(pos: vec3f, dir: vec3f, footprint: f32) -> vec4f {
     return vec4f(pos, 0.0);
   }
   let top = u.grid.w;
-  let bottom = -u.look.w * 1.6 - u.ambient * 1.2 - 0.1;
+  let bottom = -u.grid.w;
   var a = pos;
   if (pos.y > top) {
     a = pos + dir * ((pos.y - top) / -dir.y);
@@ -455,23 +437,20 @@ struct Trace {
   direction: vec3f,
   pos: vec3f,
   captured: bool,
-  hitWater: bool,
   closest: f32,
 };
 
-// src/shaders.js threeBodyColor, stopping where the ray meets the water.
+// src/shaders.js threeBodyColor: a ray from the planet out past the holes.
 fn trace(startPos: vec3f, startDir: vec3f, footprint: f32) -> Trace {
   var pos = startPos;
   var direction = normalize(startDir);
   var captured = false;
-  var hitWater = false;
   var disk: DiskState;
   disk.color = vec3f(0.0);
   disk.alpha = 1.0;
   var closest = 1000.0;
   let diskHalfHeight = kDiskHeight * clamp(kThreeBodyDiskOuter / kDiskOuterRadius, 0.4, 1.0);
   let slabHalfHeight = kDiskHeight * 1.8;
-  var straight = true;
   for (var i = 0; i < kMaxTraceSteps; i++) {
     var nearest = 1e6;
     var nearestRadii = 1e6;
@@ -499,7 +478,6 @@ fn trace(startPos: vec3f, startDir: vec3f, footprint: f32) -> Trace {
       leaving = leaving && dot(relative, direction) > 0.0;
     }
     if (captured || disk.alpha < 0.02) {
-      straight = false;
       break;
     }
     if (leaving && nearestRadii > kThreeBodyTailRadii) {
@@ -530,14 +508,6 @@ fn trace(startPos: vec3f, startDir: vec3f, footprint: f32) -> Trace {
     pos += ray;
     direction = normalize(ray);
 
-    if (pos.y < u.grid.w && surfaceGap(pos, footprint) <= 0.0) {
-      let hit = findSurface(previousPos, pos, 1, footprint);
-      pos = hit.xyz;
-      hitWater = true;
-      straight = false;
-      break;
-    }
-
     for (var b = 0; b < 3; b++) {
       if (!sampleDisk[b]) {
         continue;
@@ -555,19 +525,8 @@ fn trace(startPos: vec3f, startDir: vec3f, footprint: f32) -> Trace {
       }
     }
   }
-  if (straight) {
-    let hit = straightToWater(pos, direction, footprint);
-    if (hit.w > 0.5) {
-      pos = hit.xyz;
-      hitWater = true;
-    }
-  }
-  let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +
-    exp(-pow((closest - 2.3) / 0.28, 2.0)) * 0.05;
-  var glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + kDiskLit * 0.18);
-  if (captured) {
-    glow *= smoothstep(1.08, 1.48, closest);
-  }
+  // No painted ring glow (src/shaders.js): the photon ring is the disk's own bent light.
+  let glow = vec3f(0.0);
   var result: Trace;
   result.disk = disk.color;
   result.glow = glow;
@@ -575,7 +534,6 @@ fn trace(startPos: vec3f, startDir: vec3f, footprint: f32) -> Trace {
   result.direction = direction;
   result.pos = pos;
   result.captured = captured;
-  result.hitWater = hitWater;
   result.closest = closest;
   return result;
 }
@@ -601,7 +559,7 @@ fn diskSpill(p: vec3f, n: vec3f) -> vec3f {
   for (var b = 0; b < 3; b++) {
     let body = u.bodies[b];
     if (body.w <= 0.0) { continue; }
-    let d = body.xyz - p;
+    let d = body.xyz - u.origin.xyz;
     let r2 = dot(d, d);
     let reach = body.w * kThreeBodyDiskOuter;
     light += vec3f(1.0, 0.58, 0.26) * 0.9 * reach * reach / (r2 + reach * reach) * max(dot(n, d * inverseSqrt(r2)), 0.0);
@@ -609,60 +567,61 @@ fn diskSpill(p: vec3f, n: vec3f) -> vec3f {
   return light;
 }
 
+// The sky in direction dir from the planet: disk light (linear, tone-mapped at the end), and the ring's
+// glow and the photo (display).
+struct Sky {
+  disk: vec3f,
+  display: vec3f,
+};
+
+fn skyFrom(dir: vec3f, blurIn: f32) -> Sky {
+  let t = trace(u.origin.xyz, dir, 0.0);
+  var sky: Sky;
+  sky.disk = t.disk;
+  sky.display = t.glow;
+  if (!t.captured) {
+    // Near a shadow the rays fan out over the whole photo from pixel to pixel: read it blurred there.
+    let blur = blurIn + (1.0 - smoothstep(1.6, 3.0, t.closest)) * 4.0;
+    sky.display += skyColor(t.direction, blur) * t.transmit;
+  }
+  return sky;
+}
+
 @fragment
 fn waterFragment(in: VOut) -> @location(0) vec4f {
   let offset = in.uv - 0.5;
-  var dir = normalize(u.forward + u.right * (offset.x * u.fov * u.aspect) + u.up * (offset.y * u.fov));
-  var pos = u.camPos;
-  var diskLight = vec3f(0.0);
-  var display = vec3f(0.0);
-  var throughput = 1.0;
-  var blur = 0.0;
-  var travelled = 0.0;
-  var rayFootprint = 0.0;
+  let dir = normalize(u.forward + u.right * (offset.x * u.fov * u.aspect) + u.up * (offset.y * u.fov));
   let pixelAngle = u.fov / u.resolution.y;
-  for (var bounce = 0; bounce < 3; bounce++) {
-    let t = trace(pos, dir, rayFootprint);
-    diskLight += t.disk * throughput;
-    display += t.glow * throughput;
-    let carried = throughput * t.transmit;
-    if (t.captured) {
-      break;
-    }
-    // Near a shadow the rays fan out over the whole photo from pixel to pixel: read it blurred there.
-    blur += (1.0 - smoothstep(1.6, 3.0, t.closest)) * 4.0;
-    if (!t.hitWater || bounce == 2) {
-      display += skyColor(t.direction, blur) * carried;
-      break;
-    }
-    travelled += length(t.pos - pos);
-    // The pixel's footprint on the water: stretched along the view the more it grazes the surface.
-    let footprint = travelled * pixelAngle / max(abs(t.direction.y), 0.12);
-    let n = waterNormal(t.pos.xz, footprint);
-    let cosine = clamp(dot(-t.direction, n), 0.0, 1.0);
-    let f0 = u.look.x;
-    let fresnel = f0 + (1.0 - f0) * pow(1.0 - cosine, 5.0);
-    let body = vec3f(0.004, 0.016, 0.026) + diskSpill(t.pos, n) * u.look.y;
-    display += body * (1.0 - fresnel) * carried;
-    throughput = carried * fresnel * u.look.z;
-    // A rippled surface mirrors a little blurred, more the steeper it is.
-    blur += u.sky.w * (1.0 - n.y) * 60.0 + 0.6;
-    dir = reflect(t.direction, n);
-    if (u.masses.w > 0.5 && bounce == 0) {
-      let mode = i32(u.masses.w);
-      if (mode == 1) { return vec4f(n * 0.5 + 0.5, 1.0); }
-      if (mode == 2) { return vec4f(max(dir.y, 0.0) * 10.0, max(-dir.y, 0.0) * 10.0, 0.0, 1.0); }
-      if (mode == 3) {
-        let again = trace(t.pos + n * (0.02 + footprint * 0.05), normalize(vec3f(dir.x, max(dir.y, 0.002), dir.z)), footprint);
-        return vec4f(select(0.0, 1.0, again.hitWater), select(0.0, 1.0, again.captured), fract(t.pos.y * 4.0), 1.0);
-      }
-      if (mode == 4) { return vec4f(fract(t.pos.y * 2.0), footprint, 0.0, 1.0); }
-    }
-    dir.y = max(dir.y, 0.002);
-    dir = normalize(dir);
-    pos = t.pos + n * (0.02 + footprint * 0.05);
-    rayFootprint = footprint;
+  if (dir.y >= -1e-4) {
+    let sky = skyFrom(dir, 0.0);
+    return vec4f(toneMap(sky.disk) + sky.display, 1.0);
   }
-  return vec4f(toneMap(diskLight) + display, 1.0);
+  // Down: the lake, or the shore round it (dark ground, a little sky light on it).
+  let eye = u.camPos;
+  let level = eye + dir * (eye.y / -dir.y);
+  if (length(level.xz) > u.look.w) {
+    let haze = skyColor(vec3f(dir.x, 0.02, dir.z), 6.0) * 0.06;
+    return vec4f(vec3f(0.004, 0.005, 0.007) + haze, 1.0);
+  }
+  var hit = straightToWater(eye, dir, 0.0);
+  if (hit.w < 0.5) {
+    hit = vec4f(level, 1.0);
+  }
+  // The pixel's footprint on the water: stretched along the view the more it grazes the surface.
+  let footprint = length(hit.xyz - eye) * pixelAngle / max(abs(dir.y), 0.12);
+  let n = waterNormal(hit.xz, footprint);
+  let mode = i32(u.origin.w);
+  if (mode == 1) { return vec4f(n * 0.5 + 0.5, 1.0); }
+  if (mode == 4) { return vec4f(fract(hit.y * 2.0) , footprint, 0.0, 1.0); }
+  let cosine = clamp(dot(-dir, n), 0.0, 1.0);
+  let f0 = u.look.x;
+  let fresnel = f0 + (1.0 - f0) * pow(1.0 - cosine, 5.0);
+  var reflected = reflect(dir, n);
+  reflected.y = max(reflected.y, 0.002);
+  // A rippled surface mirrors a little blurred, more the steeper it is.
+  let sky = skyFrom(normalize(reflected), u.sky.w * (1.0 - n.y) * 60.0 + 0.6);
+  let weight = fresnel * u.look.z;
+  let body = vec3f(0.004, 0.016, 0.026) + diskSpill(hit.xyz, n) * u.look.y;
+  return vec4f(toneMap(sky.disk * weight) + sky.display * weight + body * (1.0 - fresnel), 1.0);
 }
 `;

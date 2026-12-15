@@ -615,7 +615,7 @@ const kThreeBodyTailRadii = 60.0;
 const kPhotonCapture = 1.45;
 
 // Each three-body disk's outer radius, in its hole's radii (three-body.js DISK_OUTER_RADII).
-const kThreeBodyDiskOuter = 6.5;
+const kThreeBodyDiskOuter = 10.0;
 
 // The disks' light and photon-ring glow (already tone mapped), and where the ray finally heads; the photo
 // behind is added by the caller, which can measure the ray's spread across pixels.
@@ -724,14 +724,10 @@ fn threeBodyColor(startPos: vec3f, startDir: vec3f) -> ThreeBodyTrace {
       }
     }
   }
-  let ring = exp(-pow((closest - 1.58) / 0.13, 2.0)) * 0.22 + exp(-pow((closest - 1.9) / 0.2, 2.0)) * 0.12 +
-    exp(-pow((closest - 2.3) / 0.28, 2.0)) * 0.05;
-  let glow = vec3f(1.0, 0.95, 0.86) * ring * (0.54 + u.diskLit * 0.18);
+  // No painted ring glow: the photon ring here is the disk's own light, bent round the photon sphere and
+  // picked up above (a colourless glow on top was a grey band between each shadow and its disk).
   let emissive = webToneMap(disk.color);
-  if (captured) {
-    return ThreeBodyTrace(emissive + glow * smoothstep(1.08, 1.48, closest), direction, true, closest);
-  }
-  return ThreeBodyTrace(emissive + glow, direction, false, closest);
+  return ThreeBodyTrace(emissive, direction, captured, closest);
 }
 
 @fragment

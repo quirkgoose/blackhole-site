@@ -1,30 +1,43 @@
-// Water prototype: the web app's black holes (src/three-body.js) roaming over a lake that mirrors the
-// photo sky. The lake's surface rises under each hole and runs in waves as they move (water-shaders.js).
+// Water prototype: a lake on a small planet, under a sky where the web app's black holes (src/three-body.js)
+// roam far off. The lake mirrors that sky, and the holes' changing pull sets it sloshing
+// (water-shaders.js explains the model).
 import { createThreeBody, SCENE_SCALE } from './src/three-body.js';
 import { backgroundCatalog } from './src/catalog.js';
 import { renderShader, waterShader } from './water-shaders.js';
 
-// The holes' box: the sim's 360-degree cube (fitFrame with cube), fitted for this camera distance and
-// field of view, and raised so its floor is LIFT_MARGIN above the water.
+// The holes' box: the sim's 360-degree cube (fitFrame with cube), fitted for this distance and field of
+// view (scene units).
 const FIT_DISTANCE = 34;
 const FIT_FOV = 0.644;
-const BOX_HALF = 0.5 * FIT_FOV * FIT_DISTANCE; // world units (CUBE_FILL 1)
-const LIFT_MARGIN = 4.5;
-const LIFT = BOX_HALF + LIFT_MARGIN;
+// The planet: PLANET_DISTANCE from the box's middle, which stands PLANET_ELEVATION (radians) above its
+// horizon, toward -z. Its up is the holes' +y. Every ray into the sky starts here; the planet is far too
+// small to see from there, so none comes back to it.
+const PLANET_DISTANCE = 46;
+const PLANET_ELEVATION = 0.26;
+const PLANET = [0, -PLANET_DISTANCE * Math.sin(PLANET_ELEVATION), PLANET_DISTANCE * Math.cos(PLANET_ELEVATION)];
 // Simulation time units a second, as the app.
 const TIME_SCALE = 0.2;
 const LENSING_PER_MASS = 0.43;
-// The water's height grid: GRID cells a side over GRID_SIZE world units, centred under the box.
+// The lake (its own units, the water level at y = 0): a round lake LAKE_RADIUS across its middle, on a
+// GRID-cell height grid just covering it. The eye stands EYE_HEIGHT above the water, EYE_FROM_SHORE in from
+// the near shore, facing the holes.
+const LAKE_RADIUS = 60;
 const GRID = 512;
-const GRID_SIZE = BOX_HALF * 5;
-const MAX_WATER_STEP = 0.012;
+const GRID_SIZE = LAKE_RADIUS * 2;
+const EYE_HEIGHT = 2.5;
+const EYE_FROM_SHORE = 8;
+const MAX_WATER_STEP = 0.004;
+// The holes' pull at the planet tips the lake by its sideways change: the pull less its average over the
+// last SLOW time units (a steady pull tips nothing the water has not long settled to), relative to its
+// size, times params.tide (rise per unit of lake per unit of relative change).
+const SLOW = 2;
 
 const params = {
   holes: 3,
-  lift: 9, // how high the water stands under a hole: lift * m / h at height h
-  waveSpeed: 6, // world units a second
-  damping: 0.35,
-  ambient: 0.05, // wind-wave height
+  tide: 0.3, // the lake's slope per unit of relative change in the pull
+  waveSpeed: 18, // lake units a second
+  damping: 0.12,
+  ambient: 0.03, // wind-wave height
   mirror: 0.12, // reflectance straight on (real water 0.02)
   reflect: 2.2, // reflected light's brightness (1: physical)
   glow: 1.2, // disk light on the water
@@ -154,7 +167,7 @@ for (const module of [waterModule, renderModule]) {
   });
 }
 
-const waterUniforms = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const waterUniforms = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 const renderUniforms = device.createBuffer({ size: 304, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 // waterBindings[k] reads height texture k and writes the other.
 const waterBindings = [0, 1].map((k) =>
@@ -195,20 +208,19 @@ function setHoleCount(count) {
   else holes = createThreeBody(Math.random, count);
 }
 
-// ---- Camera: orbits the box's middle; drag to turn, wheel to come closer ----
+// ---- Camera: stands on the shore; drag to look round, wheel to zoom ----
 
-const camera = { yaw: 0.35, pitch: 0.1, distance: 46 };
-const target = [0, LIFT * 0.62, 0];
+// Facing -z (toward the holes), a little below them so the lake shows. One standing on the ground can look
+// up and down only so far: never straight up or straight down onto the water.
+const camera = { yaw: 0, pitch: PLANET_ELEVATION - 0.16, fov: 0.9 };
+const eye = [0, EYE_HEIGHT, LAKE_RADIUS - EYE_FROM_SHORE];
 function cameraBasis() {
-  // Keep the camera at least 2 units above the water.
-  const maxPitch = Math.asin(Math.min(0.95, (target[1] - 2) / camera.distance));
-  camera.pitch = Math.min(Math.max(camera.pitch, -0.6), maxPitch);
+  camera.pitch = Math.min(Math.max(camera.pitch, -0.55), 0.9);
   const cp = Math.cos(camera.pitch);
   const forward = [-Math.sin(camera.yaw) * cp, Math.sin(camera.pitch), -Math.cos(camera.yaw) * cp];
-  const position = target.map((x, k) => x - forward[k] * camera.distance);
   const right = normalize(cross(forward, [0, 1, 0]));
   const up = cross(right, forward);
-  return { position, forward, right, up };
+  return { position: eye, forward, right, up };
 }
 function cross(a, b) {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -225,14 +237,14 @@ canvas.addEventListener('pointerdown', (event) => {
 });
 canvas.addEventListener('pointermove', (event) => {
   if (!dragging) return;
-  camera.yaw -= (event.clientX - dragging.x) * 0.005;
-  camera.pitch += (event.clientY - dragging.y) * 0.004;
+  camera.yaw -= (event.clientX - dragging.x) * 0.004 * camera.fov;
+  camera.pitch += (event.clientY - dragging.y) * 0.004 * camera.fov;
   dragging = { x: event.clientX, y: event.clientY };
 });
 canvas.addEventListener('pointerup', () => (dragging = null));
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
-  camera.distance = Math.min(Math.max(camera.distance * Math.exp(event.deltaY * 0.001), 18), 90);
+  camera.fov = Math.min(Math.max(camera.fov * Math.exp(event.deltaY * 0.001), 0.3), 1.4);
 }, { passive: false });
 window.addEventListener('keydown', (event) => {
   if (event.target instanceof HTMLInputElement) return;
@@ -268,9 +280,8 @@ function resize() {
 window.addEventListener('resize', resize);
 resize();
 
-const FOV = 0.9; // 2 tan(half the vertical field of view)
-const waterData = new Float32Array(24);
-// Viscosity (world units^2 a second): see water-shaders.js stepWater.
+const waterData = new Float32Array(16);
+// Viscosity (lake units^2 a second): see water-shaders.js stepWater.
 const VISCOSITY = 0.02;
 let waterStarted = false;
 const renderData = new Float32Array(76);
@@ -279,46 +290,58 @@ let last = performance.now();
 let start = last;
 let frames = 0;
 let fpsAt = last;
+// The pull's slow average (sideways x, z, and its size).
+let slowPull = null;
+let lastTilt = [0, 0];
+const debugView = Number(new URLSearchParams(location.search).get('debug') || 0);
+
+// The holes' pull at the planet (simulation units, G = 1): sum m d / |d|^3.
+function pullAtPlanet(bodies, masses) {
+  const at = PLANET.map((x) => x / SCENE_SCALE);
+  const pull = [0, 0, 0];
+  bodies.forEach((b, i) => {
+    if (!(masses[i] > 0)) return;
+    const d = [b[0] / SCENE_SCALE - at[0], b[1] / SCENE_SCALE - at[1], b[2] / SCENE_SCALE - at[2]];
+    const r = Math.hypot(...d);
+    for (let k = 0; k < 3; k++) pull[k] += (masses[i] * d[k]) / (r * r * r);
+  });
+  return pull;
+}
 
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
+  const simDt = dt * TIME_SCALE * params.speed;
   holes.fitFrame(1, FIT_DISTANCE, FIT_FOV, true);
-  holes.advance(dt * TIME_SCALE * params.speed);
+  holes.advance(simDt);
 
-  const bodies = holes.sceneBodies().map((b) => (b[3] > 0 ? [b[0], b[1] + LIFT, b[2], b[3]] : [0, -1000, 0, 0]));
-  // The water feels each hole as it grows in (sceneBodies' w is 0.43 m while grown).
+  const bodies = holes.sceneBodies().map((b) => (b[3] > 0 ? b : [0, 0, 5000, 0]));
   const masses = bodies.map((b) => b[3] / LENSING_PER_MASS);
   const disks = holes.disks();
 
+  // The lake's slope: the pull's sideways change at the planet, relative to the pull.
+  const pull = pullAtPlanet(bodies, masses);
+  const size = Math.hypot(...pull);
+  if (!slowPull) slowPull = [pull[0], pull[2], size];
+  const blend = 1 - Math.exp(-simDt / SLOW);
+  slowPull = [slowPull[0] + (pull[0] - slowPull[0]) * blend, slowPull[1] + (pull[2] - slowPull[1]) * blend, slowPull[2] + (size - slowPull[2]) * blend];
+  const scale = params.tide / Math.max(slowPull[2], 1e-6);
+  // Water stands higher where the pull points (the slope rises toward it).
+  const tilt = [(pull[0] - slowPull[0]) * scale, (pull[2] - slowPull[1]) * scale];
+  lastTilt = tilt;
+
   // Water steps.
   const steps = Math.max(1, Math.ceil(dt / MAX_WATER_STEP));
-  const origin = [target[0] - GRID_SIZE / 2, target[2] - GRID_SIZE / 2];
-  waterData.set([origin[0], origin[1], GRID_SIZE, GRID, dt / steps, params.waveSpeed, params.damping, params.lift], 0);
-  bodies.forEach((b, i) => waterData.set([b[0], b[1], b[2], masses[i]], 8 + i * 4));
-  // The pull's mean height over the lake (water-shaders.js eqAt), on a coarse grid.
-  let meanLift = 0;
-  const SAMPLES = 24;
-  for (let i = 0; i < SAMPLES; i++) {
-    for (let j = 0; j < SAMPLES; j++) {
-      const x = origin[0] + ((i + 0.5) / SAMPLES) * GRID_SIZE;
-      const z = origin[1] + ((j + 0.5) / SAMPLES) * GRID_SIZE;
-      bodies.forEach((b, k) => {
-        if (masses[k] > 0) meanLift += (params.lift * masses[k]) / Math.hypot(x - b[0], z - b[2], Math.max(b[1], 1));
-      });
-    }
-  }
-  meanLift /= SAMPLES * SAMPLES;
-  waterData.set([meanLift, VISCOSITY, waterStarted ? 0 : 1, 0], 20);
+  const origin = [-GRID_SIZE / 2, -GRID_SIZE / 2];
+  waterData.set([origin[0], origin[1], GRID_SIZE, GRID], 0);
+  waterData.set([dt / steps, params.waveSpeed, params.damping, VISCOSITY], 4);
+  waterData.set([tilt[0], tilt[1], 0, 0], 8);
+  waterData.set([LAKE_RADIUS, waterStarted ? 0 : 1, 0, 0], 12);
   waterStarted = true;
   device.queue.writeBuffer(waterUniforms, 0, waterData);
 
-  // The highest the water can stand, for the ray test (the mounds overshoot a little as they move).
-  let maxHeight = 0;
-  bodies.forEach((b, i) => {
-    if (masses[i] > 0) maxHeight += (params.lift * masses[i]) / Math.max(b[1], 1);
-  });
-  maxHeight = maxHeight * 1.6 + params.ambient * 1.2 + 0.1;
+  // The highest the water can stand, for the ray test (the slope at the shore, overshooting as it sloshes).
+  const maxHeight = Math.hypot(...tilt) * LAKE_RADIUS * 2.5 + params.ambient * 1.2 + 0.3;
 
   const cam = cameraBasis();
   const aspect = canvas.width / Math.max(canvas.height, 1);
@@ -326,10 +349,10 @@ function frame(now) {
   const photoAspect = photo.width / Math.max(photo.height, 1);
   const elevationSpan = Math.min(azimuthSpan / photoAspect, Math.PI * 0.45);
   // Mip level: the pixel's angle over the photo texel's.
-  const baseLod = Math.log2(Math.max((FOV / canvas.height) / (azimuthSpan / photo.width), 1e-3));
-  renderData.set([canvas.width, canvas.height, (now - start) / 1000, FOV], 0);
+  const baseLod = Math.log2(Math.max((camera.fov / canvas.height) / (azimuthSpan / photo.width), 1e-3));
+  renderData.set([canvas.width, canvas.height, (now - start) / 1000, camera.fov], 0);
   renderData.set([...cam.position, aspect], 4);
-  renderData.set([...cam.forward, params.lift], 8);
+  renderData.set([...cam.forward, 0], 8);
   renderData.set([...cam.right, params.ambient], 12);
   renderData.set([...cam.up, photoAspect], 16);
   bodies.forEach((b, i) => renderData.set(b, 20 + i * 4));
@@ -340,8 +363,8 @@ function frame(now) {
   renderData.set([...disks.diskFlareRadius, 0], 56);
   renderData.set([origin[0], origin[1], GRID_SIZE, maxHeight], 60);
   renderData.set([azimuthSpan, elevationSpan, baseLod, params.ambient], 64);
-  renderData.set([params.mirror, params.glow, params.reflect, meanLift], 68);
-  renderData.set([...masses, Number(new URLSearchParams(location.search).get('debug') || 0)], 72);
+  renderData.set([params.mirror, params.glow, params.reflect, LAKE_RADIUS], 68);
+  renderData.set([...PLANET, debugView], 72);
   device.queue.writeBuffer(renderUniforms, 0, renderData);
 
   const encoder = device.createCommandEncoder();
@@ -371,6 +394,6 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
-window.__water = { params, camera, holes: () => holes, scale: SCENE_SCALE };
+window.__water = { params, camera, holes: () => holes, scale: SCENE_SCALE, slope: () => lastTilt };
 loadPhoto(photoIndex);
 requestAnimationFrame(frame);

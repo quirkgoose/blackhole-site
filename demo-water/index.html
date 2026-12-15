@@ -23,8 +23,8 @@
   <div id="panel">
     <div id="fps">…</div>
     <label>블랙홀 수 <input type="range" min="2" max="3" step="1" data-param="holes" /><output></output></label>
-    <label>수면 융기 <input type="range" min="0" max="12" step="0.1" data-param="lift" /><output></output></label>
-    <label>파동 속도 <input type="range" min="1" max="14" step="0.1" data-param="waveSpeed" /><output></output></label>
+    <label>조석 세기 <input type="range" min="0" max="0.5" step="0.005" data-param="tide" /><output></output></label>
+    <label>파동 속도 <input type="range" min="4" max="40" step="0.5" data-param="waveSpeed" /><output></output></label>
     <label>감쇠 <input type="range" min="0" max="2" step="0.01" data-param="damping" /><output></output></label>
     <label>잔물결 <input type="range" min="0" max="0.3" step="0.005" data-param="ambient" /><output></output></label>
     <label>반사율 <input type="range" min="0.02" max="0.4" step="0.01" data-param="mirror" /><output></output></label>
@@ -33,7 +33,7 @@
     <label>시간 배속 <input type="range" min="0" max="3" step="0.05" data-param="speed" /><output></output></label>
     <label>해상도 <input type="range" min="0.4" max="1" step="0.05" data-param="renderScale" /><output></output></label>
     <button id="next-photo">다음 사진 ( ] )</button>
-    <div class="hint">드래그: 시점 회전 · 휠: 거리 · [ ]: 사진</div>
+    <div class="hint">드래그: 둘러보기 · 휠: 확대 · [ ]: 사진</div>
   </div>
   <div id="status"></div>
   <script type="module" src="./water.js"></script>

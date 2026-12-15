@@ -26,7 +26,7 @@ const PRESETS = {
 const DISK = {
   diskHeight: 0.83,
   diskInnerRadius: 3.3,
-  diskOuterRadius: 10.5,
+  diskOuterRadius: 15.0,
   diskLit: 0.39,
   diskDensityV: 4.6,
   diskDensityH: 4.1,
@@ -250,9 +250,19 @@ function baseHoverAngles(hoverTime) {
 function orbitView() {
   return multiHole() && settings.view === 'sky';
 }
-// How far the camera may tip above or below: further when circling several holes.
+// How far the camera may tip above or below: further when circling several holes, but never so far that
+// the top or bottom of the view reaches the sky's poles (where the panorama pinches to a point): the
+// view's half height above the pitch stays POLE_MARGIN short of straight up or down.
+const POLE_MARGIN = 0.2;
 function pitchLimit() {
-  return orbitView() ? 1.15 : 0.58;
+  const fov = orbitView() ? state.orbitFov || threeBodyFovScale() : effectiveFovScale();
+  const poles = Math.PI / 2 - POLE_MARGIN - Math.atan(0.5 * fov);
+  return Math.max(0.2, Math.min(orbitView() ? 1.15 : 0.58, poles));
+}
+// The drag's limit: a little past the hover's for one hole, never past the poles' (pitchLimit).
+function dragPitchLimit() {
+  const fov = orbitView() ? state.orbitFov || threeBodyFovScale() : effectiveFovScale();
+  return Math.max(0.2, Math.min(Math.max(0.72, pitchLimit()), Math.PI / 2 - POLE_MARGIN - Math.atan(0.5 * fov)));
 }
 
 function alignCameraToCurrentAutoHoverStart() {
@@ -338,6 +348,10 @@ function buildScene(dt) {
     const targetPitch = clamp(autoHoverPitch, -pitchLimit(), pitchLimit());
     state.cameraYaw += (autoHoverYaw - state.cameraYaw) * smoothing;
     state.cameraPitch += (targetPitch - state.cameraPitch) * smoothing;
+  } else {
+    // Zooming out widens the view: the camera tips back from the poles.
+    const limit = dragPitchLimit();
+    state.cameraPitch += (clamp(state.cameraPitch, -limit, limit) - state.cameraPitch) * smoothing;
   }
   state.cameraRoll *= Math.exp(-Math.max(dt, 0) / 0.5);
   const camera = applyRoll(cameraFromAngles(state.cameraYaw, state.cameraPitch, distance), state.cameraRoll);
@@ -481,7 +495,7 @@ function buildThreeBodyScene(dt, orbit = null) {
   threeBody.fitFrame(drawableWidth / Math.max(drawableHeight, 1), distance, fovScale, !!orbit);
   // About one figure-eight lap every 20 s, as in the macOS app at its default orbit speed.
   threeBody.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE);
-  if (settings.gas) gas.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE, threeBody.gasSources());
+  if (settings.gas) gas.advance(Math.max(dt, 0) * THREE_BODY_TIME_SCALE, threeBody.gasSources(), threeBody.wallGap);
   gravitySound.update(threeBody.gravitySignal(), THREE_BODY_TIME_SCALE);
   const camera = orbit || { cameraPosition: [0, 0, distance], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0] };
   const viewFov = orbit ? orbitFovToFit(camera, fovScale, dt) : fovScale;
@@ -1198,7 +1212,7 @@ function createGasPipeline() {
             let t = dot(hole.xyz - g.camera.xyz, axis) / across;
             if (t > 0.0 && t < 1.0) {
               let r = length(g.camera.xyz + sight * t - hole.xyz) / hole.w;
-              if (r < 6.5) { out.brightness *= 1.0 - 0.85 * (1.0 - smoothstep(2.0, 6.5, r)); }
+              if (r < 10.0) { out.brightness *= 1.0 - 0.85 * (1.0 - smoothstep(2.0, 10.0, r)); }
             }
           }
           let holeView = view(hole.xyz);
@@ -1255,7 +1269,7 @@ function createGasPipeline() {
 function encodeGas(encoder) {
   if (!multiHole() || !settings.gas) return;
   const sources = threeBody.gasSources();
-  const list = gas.drawList(sources);
+  const list = gas.drawList(sources, threeBody.wallGap);
   if (list.count === 0) return;
   device.queue.writeBuffer(gasParticleBuffer, 0, list.data, 0, list.count * 4);
   const camera = state.threeBodyCamera;
@@ -1771,7 +1785,7 @@ const CLICK_DRAG_TOLERANCE = 5;
 // BlackHoleMetalRenderer.dragCamera. `dx`/`dy` are in CSS pixels with +y up, like AppKit view points.
 function dragCamera(dx, dy) {
   state.cameraYaw -= dx * 0.0072;
-  state.cameraPitch = clamp(state.cameraPitch - dy * 0.0058, -Math.max(0.72, pitchLimit()), Math.max(0.72, pitchLimit()));
+  state.cameraPitch = clamp(state.cameraPitch - dy * 0.0058, -dragPitchLimit(), dragPitchLimit());
   invalidateSceneCaches();
 }
 
