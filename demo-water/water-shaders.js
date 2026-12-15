@@ -134,7 +134,7 @@ const kEventHorizonRadius = 1.0;
 const kMaxTraceSteps = 420;
 const kThreeBodyTailRadii = 60.0;
 const kPhotonCapture = 1.45;
-const kThreeBodyDiskOuter = 10.0;
+const kThreeBodyDiskOuter = 15.0;
 const kKeplerRate = 2.63;
 const kKeplerFlowPeriod = 3.0;
 const kTidePitch = 2.5;
@@ -368,7 +368,6 @@ fn ripples(xz: vec2f, footprint: f32) -> f32 {
   // A long, slow swell only (no fine chop: it read as a shiver across the reflection).
   h += ripple(xz, vec2f(0.31, 0.19), 0.6, footprint);
   h += ripple(xz, vec2f(-0.27, 0.52), 0.35, footprint);
-  h += ripple(xz, vec2f(0.9, -0.6), 0.12, footprint);
   return h * u.ambient;
 }
 

@@ -37,9 +37,9 @@ const MAX_SLOPE = 0.008;
 const params = {
   holes: 3,
   tide: 0.15, // the lake's slope per unit of relative change in the pull
-  waveSpeed: 18, // lake units a second
+  waveSpeed: 8, // lake units a second (slower: the lake's short waves no longer shiver)
   damping: 0.35,
-  ambient: 0.02, // swell height
+  ambient: 0.008, // swell height
   mirror: 0.12, // reflectance straight on (real water 0.02)
   reflect: 0.9, // reflected light's brightness (1: physical)
   glow: 1.2, // disk light on the water
@@ -55,7 +55,12 @@ if (!navigator.gpu) {
   throw new Error('no WebGPU');
 }
 const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-const device = await adapter.requestDevice();
+// The height grid in 32-bit floats where they can be filtered: in 16 bits a height of half a unit (the
+// tilted level at the shore) is kept only to a few ten-thousandths, and the surface's slope flickered from
+// frame to frame by that much (a fine tremor in the reflection, on top of the sloshing).
+const float32Filterable = adapter.features.has('float32-filterable');
+const device = await adapter.requestDevice({ requiredFeatures: float32Filterable ? ['float32-filterable'] : [] });
+const HEIGHT_FORMAT = float32Filterable ? 'rgba32float' : 'rgba16float';
 const context = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
 context.configure({ device, format, alphaMode: 'opaque' });
@@ -65,7 +70,7 @@ context.configure({ device, format, alphaMode: 'opaque' });
 const heightTextures = [0, 1].map(() =>
   device.createTexture({
     size: [GRID, GRID],
-    format: 'rgba16float',
+    format: HEIGHT_FORMAT,
     usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   })
 );
@@ -154,7 +159,7 @@ async function loadPhoto(index) {
 
 // ---- Pipelines ----
 
-const waterModule = device.createShaderModule({ code: waterShader });
+const waterModule = device.createShaderModule({ code: waterShader.replace('rgba16float', HEIGHT_FORMAT) });
 const renderModule = device.createShaderModule({ code: renderShader });
 const waterPipeline = device.createComputePipeline({ layout: 'auto', compute: { module: waterModule, entryPoint: 'stepWater' } });
 const renderPipeline = device.createRenderPipeline({
@@ -288,7 +293,7 @@ resize();
 
 const waterData = new Float32Array(16);
 // Viscosity (lake units^2 a second): see water-shaders.js stepWater.
-const VISCOSITY = 0.02;
+const VISCOSITY = 0.4; // damps the short waves the shore throws back
 let waterStarted = false;
 const renderData = new Float32Array(76);
 const fpsLabel = document.querySelector('#fps');

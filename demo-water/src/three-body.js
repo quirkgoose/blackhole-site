@@ -53,7 +53,7 @@ const MAX_STEP = 0.004;
 // Each disk's outer radius, in its hole's own radii (Schwarzschild radii). A real disk reaches hundreds to
 // thousands of them, but its light comes mostly from the inner few tens (the brightness falls as r^-3 from
 // the innermost stable orbit at 3); 10 shows that bright part.
-export const DISK_OUTER_RADII = 10;
+export const DISK_OUTER_RADII = 15;
 // Tidal spiral arms on a disk: strength = TIDE_GAIN * (other mass / own mass) * (disk radius / distance)^3
 // for the hole with the strongest tide, up to MAX_TIDE.
 const TIDE_GAIN = 4;
@@ -416,8 +416,7 @@ export function createThreeBody(random = Math.random, count = 3) {
     }
     // As far from the others as it can be on screen (their projected distance), near the middle's depth,
     // just inside the walls.
-    let best = null;
-    let bestGap = -1;
+    const candidates = [];
     const reach = WALL_DISK * DISK_OUTER_RADII * ((LENSING_PER_MASS * mass * sizeScale) / SCENE_SCALE);
     // Measured against the two holes' sizes together (their disks grow with mass), and in 3D in the 360°
     // view's cube, which is seen from every side: by centres on screen alone, a big hole's disk could
@@ -440,11 +439,13 @@ export function createThreeBody(random = Math.random, count = 3) {
         return Math.hypot(here[0] - there[0], here[1] - there[1]);
       };
       const gap = others.length ? Math.min(...others.map((k) => apart(k) / (mass + m[k]))) : 0;
-      if (gap > bestGap) {
-        bestGap = gap;
-        best = candidate;
-      }
+      candidates.push([gap, candidate]);
     }
+    // Any spot nearly as roomy as the roomiest, at random: taking the roomiest every time put each newborn
+    // in the same place.
+    const bestGap = Math.max(...candidates.map((c) => c[0]));
+    const roomy = candidates.filter((c) => c[0] >= bestGap * 0.75);
+    const best = roomy[Math.floor(random() * roomy.length) % roomy.length][1];
     m[j] = mass;
     p[j] = best;
     // Falling in toward the others' centre of mass on a long, narrow orbit (SPAWN_TANGENTIAL, SPAWN_INFALL),

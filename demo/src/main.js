@@ -1213,7 +1213,7 @@ function createGasPipeline() {
             let t = dot(hole.xyz - g.camera.xyz, axis) / across;
             if (t > 0.0 && t < 1.0) {
               let r = length(g.camera.xyz + sight * t - hole.xyz) / hole.w;
-              if (r < 10.0) { out.brightness *= 1.0 - 0.85 * (1.0 - smoothstep(2.0, 10.0, r)); }
+              if (r < 15.0) { out.brightness *= 1.0 - 0.85 * (1.0 - smoothstep(2.0, 15.0, r)); }
             }
           }
           let holeView = view(hole.xyz);

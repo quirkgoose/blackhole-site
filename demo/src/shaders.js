@@ -617,7 +617,7 @@ const kThreeBodyTailRadii = 60.0;
 const kPhotonCapture = 1.45;
 
 // Each three-body disk's outer radius, in its hole's radii (three-body.js DISK_OUTER_RADII).
-const kThreeBodyDiskOuter = 10.0;
+const kThreeBodyDiskOuter = 15.0;
 
 // The disks' light and photon-ring glow (already tone mapped), and where the ray finally heads; the photo
 // behind is added by the caller, which can measure the ray's spread across pixels.
