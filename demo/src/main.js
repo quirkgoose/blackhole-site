@@ -1181,7 +1181,7 @@ function createGasPipeline() {
       };
       @group(0) @binding(0) var<uniform> g: GasUniforms;
       @group(0) @binding(1) var<storage, read> particles: array<vec4f>;
-      struct V { @builtin(position) position: vec4f, @location(0) corner: vec2f, @location(1) brightness: f32 };
+      struct V { @builtin(position) position: vec4f, @location(0) corner: vec2f, @location(1) brightness: f32, @location(2) redshift: f32 };
       // Tangent of the angle off the view axis, across (the camera's right) and up, and the depth.
       fn view(p: vec3f) -> vec3f {
         let d = p - g.camera.xyz;
@@ -1194,6 +1194,7 @@ function createGasPipeline() {
         var out: V;
         out.corner = corners[vi];
         out.brightness = particle.w;
+        out.redshift = 1.0;
         let seen = view(particle.xyz);
         let depth = seen.z;
         if (depth < 0.5) {
@@ -1233,12 +1234,24 @@ function createGasPipeline() {
         let fov = g.camera.w;
         let aspect = g.forward.w;
         let screen = vec2f(-2.0 * angle.x / (fov * aspect), -2.0 * angle.y / fov);
+        // Gravitational redshift sqrt(1 - rs / r) from every hole (as the disks): gas deep in a hole's well
+        // arrives dimmer (about g^3) and redder.
+        var potential = 0.0;
+        for (var h = 0; h < 3; h++) {
+          let hole = g.holes[h];
+          if (hole.w > 0.0) { potential += hole.w / max(length(particle.xyz - hole.xyz), hole.w * 1.06); }
+        }
+        let redshift = sqrt(clamp(1.0 - potential, 0.16, 1.0));
+        out.brightness *= redshift * redshift * redshift;
+        out.redshift = redshift;
         out.position = vec4f(screen + out.corner * g.dot.xy, 0.0, 1.0);
         return out;
       }
       @fragment fn fs(in: V) -> @location(0) vec4f {
         let glow = max(exp(-dot(in.corner, in.corner) * 4.5) - 0.011, 0.0) * in.brightness;
-        return vec4f(vec3f(1.0, 0.64, 0.34) * glow * ${GAS_GLOW}, 0.0);
+        let base = vec3f(1.0, 0.64, 0.34);
+        let color = mix(base, base * vec3f(1.22, 0.62, 0.38), clamp((1.0 - in.redshift) * 2.2, 0.0, 1.0));
+        return vec4f(color * glow * ${GAS_GLOW}, 0.0);
       }
     `,
   });

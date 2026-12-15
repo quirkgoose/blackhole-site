@@ -210,13 +210,15 @@ fn mergerRipple(screenUV: vec2f) -> vec2f {
 // widths, so the band right outside a shadow shows real stars and moves with the hole. (Continuing at
 // tan's steep slope instead put it dozens of photo widths out; read at each pixel's footprint it then
 // averaged to one flat colour that never moved.)
-const kThreeBodyBackSlope = 1.5;
+const kThreeBodyBackSlope = 2.3; // photo heights per radian past the limit
 const kThreeBodyBackEase = 0.3;
 
 fn threeBodySkyLimit() -> f32 {
   let aspect = u.resolution.x / max(u.resolution.y, 1.0);
   let cornerTan = u.fovScale * 0.5 * sqrt(aspect * aspect + 1.0);
-  return min(max(1.1, atan(cornerTan) + 0.15), 1.45);
+  // Scaled to the field of view (as the Metal shader): through the telephoto lens a fixed 63 degrees put a
+  // ray bent a few degrees a dozen photo widths out, onto mirrored copy after copy (a kaleidoscope of rings).
+  return min(atan(cornerTan * 1.3), 1.45);
 }
 
 // Where the ray lands on the photo, before mirroring past its edges (see photoFootprintDisplay). Inside
@@ -745,7 +747,7 @@ fn blackHoleFragment(in: VOut) -> @location(0) vec4f {
       return vec4f(clamp(sky + trace.color, vec3f(0.0), vec3f(1.0)), 1.0);
     }
     // Every pixel gets here, so the photo position's change to the neighbouring pixels is well defined.
-    let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope));
+    let screenUV = mergerRipple(photoScreenUV(trace.direction, threeBodySkyLimit(), kThreeBodyBackSlope * u.fovScale));
     // A ray that wound round a hole close to its photon sphere (closest approach under about 2.4 radii)
     // sees the whole sky squeezed into a sliver far finer than a pixel; the steps cannot follow that, and
     // neighbouring pixels land on unrelated parts of the photo (a mottled ring round the shadow). What the

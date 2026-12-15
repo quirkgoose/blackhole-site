@@ -212,15 +212,16 @@ function setHoleCount(count) {
 
 // ---- Camera: stands on the shore; drag to look round, wheel to zoom ----
 
-// A fixed view facing -z (toward the holes), a little up from the horizon, about a sixth of the way round
-// the sky (60 degrees across on a wide window). The planet rocks on its spin: the view turns SWAY either way
-// and back once every SWAY_PERIOD seconds. The wheel zooms.
-const SWAY = 0.32;
-const SWAY_PERIOD = 70;
-const camera = { yaw: 0, pitch: 0.12, fov: 0.68 };
+// A telephoto view facing -z (toward the holes), as the Mac app's: dragging turns it, tipping up from the
+// horizon (pitch 0: the water fills at most the lower half) to MAX_PITCH, and MAX_YAW either way. The wheel
+// zooms.
+const MAX_PITCH = 0.6;
+const MAX_YAW = 0.9;
+const camera = { yaw: 0, pitch: 0.16, fov: 0.4 };
 const eye = [0, EYE_HEIGHT, LAKE_RADIUS - EYE_FROM_SHORE];
 function cameraBasis() {
-  camera.yaw = SWAY * Math.sin((2 * Math.PI * performance.now()) / 1000 / SWAY_PERIOD);
+  camera.pitch = Math.min(Math.max(camera.pitch, 0), MAX_PITCH);
+  camera.yaw = Math.min(Math.max(camera.yaw, -MAX_YAW), MAX_YAW);
   const cp = Math.cos(camera.pitch);
   const forward = [-Math.sin(camera.yaw) * cp, Math.sin(camera.pitch), -Math.cos(camera.yaw) * cp];
   const right = normalize(cross(forward, [0, 1, 0]));
@@ -235,6 +236,18 @@ function normalize(v) {
   return v.map((x) => x / l);
 }
 
+let dragging = null;
+canvas.addEventListener('pointerdown', (event) => {
+  dragging = { x: event.clientX, y: event.clientY };
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener('pointermove', (event) => {
+  if (!dragging) return;
+  camera.yaw -= (event.clientX - dragging.x) * 0.0035 * camera.fov;
+  camera.pitch += (event.clientY - dragging.y) * 0.0035 * camera.fov;
+  dragging = { x: event.clientX, y: event.clientY };
+});
+canvas.addEventListener('pointerup', () => (dragging = null));
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
   camera.fov = Math.min(Math.max(camera.fov * Math.exp(event.deltaY * 0.001), 0.3), 1.4);

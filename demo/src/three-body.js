@@ -419,7 +419,11 @@ export function createThreeBody(random = Math.random, count = 3) {
     let best = null;
     let bestGap = -1;
     const reach = WALL_DISK * DISK_OUTER_RADII * ((LENSING_PER_MASS * mass * sizeScale) / SCENE_SCALE);
-    for (let tries = 0; tries < 40; tries++) {
+    // Measured against the two holes' sizes together (their disks grow with mass), and in 3D in the 360°
+    // view's cube, which is seen from every side: by centres on screen alone, a big hole's disk could
+    // still reach the newborn.
+    const cubeView = perspectiveGain === 0;
+    for (let tries = 0; tries < 80; tries++) {
       const angle = random() * 2 * Math.PI;
       const depth = (random() - 0.5) * 2 * Math.min(zBack, zFront);
       const perspective = lean(depth);
@@ -430,7 +434,12 @@ export function createThreeBody(random = Math.random, count = 3) {
       ];
       const onScreen = (q) => [q[0] / lean(q[2]), q[1] / lean(q[2])];
       const here = onScreen(candidate);
-      const gap = others.length ? Math.min(...others.map((k) => { const there = onScreen(p[k]); return Math.hypot(here[0] - there[0], here[1] - there[1]); })) : 0;
+      const apart = (k) => {
+        if (cubeView) return Math.hypot(candidate[0] - p[k][0], candidate[1] - p[k][1], candidate[2] - p[k][2]);
+        const there = onScreen(p[k]);
+        return Math.hypot(here[0] - there[0], here[1] - there[1]);
+      };
+      const gap = others.length ? Math.min(...others.map((k) => apart(k) / (mass + m[k]))) : 0;
       if (gap > bestGap) {
         bestGap = gap;
         best = candidate;
