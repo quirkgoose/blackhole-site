@@ -70,7 +70,7 @@ const MAX_FLING_SPEED = 6;
 // the holes reached on their own (close passes whipped them across the screen). Faster than this, a drag
 // brings the speed back down over SPEED_RELAX time units, so flings and slingshots ease off instead of
 // stopping dead. Gentle orbits stay well under it (a close pair circles at about 0.4).
-const MAX_SPEED = 2.5;
+const MAX_SPEED = 1.75;
 const SPEED_RELAX = 0.05;
 // Gravitational-wave inspiral: a pair at distance r loses orbital energy at a rate that grows steeply as
 // they close (the quadrupole formula gives mu^2 M^3 / r^5). Taken as a drag on the pair's relative
@@ -266,6 +266,9 @@ export function createThreeBody(random = Math.random, count = 3) {
   // The holes' drawn size, as a share of their full size (the fixed view shows them at half: setSizeScale).
   let sizeScale = 1;
   const schwarzschild = (i) => (LENSING_PER_MASS * m[i] * sizeScale) / SCENE_SCALE;
+  // The pair merges at its full size whatever the drawn size: at half size (the fixed view) mergers came
+  // three times as seldom.
+  const fullSchwarzschild = (i) => (LENSING_PER_MASS * m[i]) / SCENE_SCALE;
   const accelerations = () => {
     const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
     for (let i = 0; i < 3; i++) {
@@ -477,7 +480,7 @@ export function createThreeBody(random = Math.random, count = 3) {
       for (let j = i + 1; j < 3; j++) {
         if (!m[i] || !m[j]) continue;
         const distance = Math.hypot(p[j][0] - p[i][0], p[j][1] - p[i][1], p[j][2] - p[i][2]);
-        if (distance < MERGE_SHADOWS * (schwarzschild(i) + schwarzschild(j))) {
+        if (distance < MERGE_SHADOWS * (fullSchwarzschild(i) + fullSchwarzschild(j))) {
           // The heavier hole's slot keeps the remnant.
           if (m[i] >= m[j]) merge(i, j);
           else merge(j, i);

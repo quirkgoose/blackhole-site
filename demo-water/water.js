@@ -222,7 +222,10 @@ function setHoleCount(count) {
 // zooms.
 const MAX_PITCH = 0.6;
 const MAX_YAW = 0.9;
-const camera = { yaw: 0, pitch: 0.16, fov: 0.4 };
+// It starts with the horizon a quarter of the way up the screen (HORIZON_SHARE): water below, sky above
+// (the screen spans fov in tangent, top to bottom).
+const HORIZON_SHARE = 0.25;
+const camera = { yaw: 0, pitch: Math.atan((0.5 - HORIZON_SHARE) * 0.4), fov: 0.4 };
 const eye = [0, EYE_HEIGHT, LAKE_RADIUS - EYE_FROM_SHORE];
 function cameraBasis() {
   camera.pitch = Math.min(Math.max(camera.pitch, 0), MAX_PITCH);
