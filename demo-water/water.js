@@ -8,12 +8,13 @@ import { renderShader, waterShader } from './water-shaders.js';
 // The holes' box: the sim's 360-degree cube (fitFrame with cube), fitted for this distance and field of
 // view (scene units).
 const FIT_DISTANCE = 34;
-const FIT_FOV = 0.644;
+// A roomy box, so the holes meet now and then rather than at once.
+const FIT_FOV = 0.9;
 // The planet: PLANET_DISTANCE from the box's middle, which stands PLANET_ELEVATION (radians) above its
 // horizon, toward -z. Its up is the holes' +y. Every ray into the sky starts here; the planet is far too
 // small to see from there, so none comes back to it.
 const PLANET_DISTANCE = 46;
-const PLANET_ELEVATION = 0.26;
+const PLANET_ELEVATION = 0.36;
 const PLANET = [0, -PLANET_DISTANCE * Math.sin(PLANET_ELEVATION), PLANET_DISTANCE * Math.cos(PLANET_ELEVATION)];
 // Simulation time units a second, as the app.
 const TIME_SCALE = 0.2;
@@ -208,24 +209,30 @@ let current = 0;
 
 // ---- Holes ----
 
+// The holes drawn small, as if far off over the lake (as the Mac app's water view).
+const HOLE_SIZE = 0.6;
 let holes = createThreeBody(Math.random, params.holes);
+holes.setSizeScale(HOLE_SIZE);
 function setHoleCount(count) {
   params.holes = count;
   if (holes.setCount) holes.setCount(count);
   else holes = createThreeBody(Math.random, count);
+  holes.setSizeScale(HOLE_SIZE);
 }
 
 // ---- Camera: stands on the shore; drag to look round, wheel to zoom ----
 
-// A telephoto view facing -z (toward the holes), as the Mac app's: dragging turns it, tipping up from the
-// horizon (pitch 0: the water fills at most the lower half) to MAX_PITCH, and MAX_YAW either way. The wheel
-// zooms.
+// A wide view facing -z (toward the holes), as the Mac app's, the whole box in it with sky round it (wider
+// on a portrait screen, so the box still fits across): dragging turns it, tipping up from the horizon
+// (pitch 0: the water fills at most the lower half) to MAX_PITCH, and MAX_YAW either way. The wheel zooms.
 const MAX_PITCH = 0.6;
 const MAX_YAW = 0.9;
 // It starts with the horizon a quarter of the way up the screen (HORIZON_SHARE): water below, sky above
 // (the screen spans fov in tangent, top to bottom).
 const HORIZON_SHARE = 0.25;
-const camera = { yaw: 0, pitch: Math.atan((0.5 - HORIZON_SHARE) * 0.4), fov: 0.4 };
+const BASE_FOV = 1.0;
+const baseFov = () => BASE_FOV * Math.max(1, 0.75 / (innerWidth / Math.max(innerHeight, 1)));
+const camera = { yaw: 0, pitch: Math.atan((0.5 - HORIZON_SHARE) * baseFov()), fov: baseFov() };
 const eye = [0, EYE_HEIGHT, LAKE_RADIUS - EYE_FROM_SHORE];
 function cameraBasis() {
   camera.pitch = Math.min(Math.max(camera.pitch, 0), MAX_PITCH);
@@ -258,7 +265,7 @@ canvas.addEventListener('pointermove', (event) => {
 canvas.addEventListener('pointerup', () => (dragging = null));
 canvas.addEventListener('wheel', (event) => {
   event.preventDefault();
-  camera.fov = Math.min(Math.max(camera.fov * Math.exp(event.deltaY * 0.001), 0.3), 1.4);
+  camera.fov = Math.min(Math.max(camera.fov * Math.exp(event.deltaY * 0.001), 0.3), 2.2);
 }, { passive: false });
 window.addEventListener('keydown', (event) => {
   if (event.target instanceof HTMLInputElement) return;
@@ -364,7 +371,9 @@ function frame(now) {
 
   const cam = cameraBasis();
   const aspect = canvas.width / Math.max(canvas.height, 1);
-  const azimuthSpan = Math.PI * 0.75;
+  // The photo spans the sky the resting view sees across, its height in proportion.
+  const restFov = baseFov();
+  const azimuthSpan = Math.min(2 * Math.atan(0.5 * restFov * aspect), Math.PI * 1.5);
   const photoAspect = photo.width / Math.max(photo.height, 1);
   const elevationSpan = Math.min(azimuthSpan / photoAspect, Math.PI * 0.45);
   // Mip level: the pixel's angle over the photo texel's.

@@ -354,21 +354,32 @@ fn threeBodyLocal(world: vec3f, body: vec4f, index: i32) -> vec3f {
 
 // ---- The lake ----
 
-// Small wind waves on top: a few deep-water trains (speed sqrt(g / k), g = 9.8 world units / s^2). A
-// train finer than the pixel's footprint on the water (world units) is faded out, not left to alias into
-// glitter.
-fn ripple(xz: vec2f, k: vec2f, amplitude: f32, footprint: f32) -> f32 {
-  let wavenumber = length(k);
-  let keep = exp(-pow(wavenumber * footprint * 0.6, 2.0));
-  return amplitude * keep * sin(dot(xz, k) + u.time * sqrt(9.8 * wavenumber));
+// The swell: six trains from a spread of directions (mostly one way, as wind sea), lengths and phases, so
+// their crests never line up into a lattice (as the Mac app's waterSwell). x: height; yz: its slope.
+const kSwell = array<vec4f, 6>(
+  vec4f(0.35, 0.21, 0.42, 0.0),
+  vec4f(-0.25, 0.29, 0.30, 1.7),
+  vec4f(0.95, 0.37, 0.20, 4.1),
+  vec4f(-0.80, 0.47, 0.14, 2.6),
+  vec4f(0.10, 0.61, 0.10, 5.3),
+  vec4f(1.60, 0.83, 0.07, 0.9),
+);
+
+fn swell(xz: vec2f, footprint: f32) -> vec3f {
+  var sum = vec3f(0.0);
+  for (var i = 0; i < 6; i++) {
+    let w = kSwell[i];
+    let k = w.y * vec2f(sin(w.x), -cos(w.x));
+    let keep = exp(-pow(w.y * footprint * 0.6, 2.0));
+    let phase = dot(xz, k) + u.time * sqrt(9.8 * w.y) + w.w;
+    let a = w.z * keep;
+    sum += vec3f(a * sin(phase), a * cos(phase) * k.x, a * cos(phase) * k.y);
+  }
+  return sum * u.ambient;
 }
 
 fn ripples(xz: vec2f, footprint: f32) -> f32 {
-  var h = 0.0;
-  // A long, slow swell only (no fine chop: it read as a shiver across the reflection).
-  h += ripple(xz, vec2f(0.31, 0.19), 0.6, footprint);
-  h += ripple(xz, vec2f(-0.27, 0.52), 0.35, footprint);
-  return h * u.ambient;
+  return swell(xz, footprint).x;
 }
 
 fn waterHeightAt(xz: vec2f, footprint: f32) -> f32 {
@@ -592,9 +603,13 @@ fn waterFragment(in: VOut) -> @location(0) vec4f {
   let offset = in.uv - 0.5;
   let dir = normalize(u.forward + u.right * (offset.x * u.fov * u.aspect) + u.up * (offset.y * u.fov));
   let pixelAngle = u.fov / u.resolution.y;
+  // The sky's glow low down (the photo's lower part, averaged): far water shows it more than any one part of
+  // the sky, and a thin mist lies along the horizon, so sky and water meet softly, not at an edge.
+  let haze = textureSampleLevel(photoTex, mirrorSampler, vec2f(0.5, 0.8), u.sky.z + 9.0).rgb;
+  let mist = exp(-abs(dir.y) / 0.05) * 0.6;
   if (dir.y >= -1e-4) {
     let sky = skyFrom(dir, 0.0);
-    return vec4f(toneMap(sky.disk) + sky.display, 1.0);
+    return vec4f(mix(toneMap(sky.disk) + sky.display, haze * 0.85, mist), 1.0);
   }
   // Down: the lake, and past it still water running on to the horizon (no dark shore line across the view).
   // The water is nearly flat beside the ray, so the hit is found by fixed-point iteration from the flat
@@ -613,12 +628,18 @@ fn waterFragment(in: VOut) -> @location(0) vec4f {
   let hit = vec4f(eye + dir * t, 1.0);
   // The pixel's footprint on the water: stretched along the view the more it grazes the surface.
   let footprint = length(hit.xyz - eye) * pixelAngle / max(abs(dir.y), 0.12);
-  var n = vec3f(0.0, 1.0, 0.0);
+  // Past the lake the same swell runs on; the lake's own motion fades into it toward its edge, without a seam.
+  let slope = swell(hit.xz, footprint).yz;
+  let swellNormal = normalize(vec3f(-slope.x, 1.0, -slope.y));
+  var n = swellNormal;
   if (!open) {
     n = waterNormal(hit.xz, footprint);
   }
-  // The lake's own motion fades out toward its edge, to meet the still water beyond without a seam.
-  n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), smoothstep(0.8, 0.97, length(hit.xz) / u.look.w)));
+  let reach = length(hit.xz) / u.look.w;
+  n = normalize(mix(n, swellNormal, smoothstep(0.8, 0.97, reach)));
+  // Far off, the many small waves in each pixel spread the reflection: it blurs and pales toward the horizon
+  // instead of standing there as a sharp mirror.
+  let rough = 1.0 - smoothstep(0.0, 0.18, -dir.y);
   let mode = i32(u.origin.w);
   if (mode == 1) { return vec4f(n * 0.5 + 0.5, 1.0); }
   if (mode == 4) { return vec4f(fract(hit.y * 2.0) , footprint, 0.0, 1.0); }
@@ -628,9 +649,11 @@ fn waterFragment(in: VOut) -> @location(0) vec4f {
   var reflected = reflect(dir, n);
   reflected.y = max(reflected.y, 0.002);
   // A rippled surface mirrors a little blurred, more the steeper it is.
-  let sky = skyFrom(normalize(reflected), u.sky.w * (1.0 - n.y) * 60.0 + 0.6);
-  let weight = fresnel * u.look.z;
+  var sky = skyFrom(normalize(reflected), u.sky.w * (1.0 - n.y) * 60.0 + 0.6 + rough * 5.5);
+  sky.display = mix(sky.display, haze, rough * 0.5);
+  let weight = fresnel * u.look.z * (1.0 - 0.25 * rough);
   let body = vec3f(0.004, 0.016, 0.026) + diskSpill(hit.xyz, n) * u.look.y;
-  return vec4f(toneMap(sky.disk * weight) + sky.display * weight + body * (1.0 - fresnel), 1.0);
+  let color = toneMap(sky.disk * weight) + sky.display * weight + body * (1.0 - fresnel);
+  return vec4f(mix(color, haze * 0.85, mist), 1.0);
 }
 `;
